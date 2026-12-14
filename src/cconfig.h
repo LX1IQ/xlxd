@@ -66,6 +66,11 @@ public:
     const char *GetJsonBindIp(void) const;
     std::string GetJsonApiKey(void) const;
 
+    bool IsEchoEnabled() const { return m_StartValues.at("ECHO.ENABLE") == "1"; }
+    char GetEchoModule() const { return m_StartValues.at("ECHO.MODULE")[0]; }
+    int GetEchoMaxSeconds() const { return std::stoi(m_StartValues.at("ECHO.MAX_RECORDING_SECONDS")); }
+    int GetEchoDelayMs() const { return std::stoi(m_StartValues.at("ECHO.PLAYBACK_DELAY_MS")); }
+
     // live settings
     int GetVoiceTos(void) const                 { return m_VoiceTos; }
     bool IsYsfAutolinkEnabled(void) const       { return m_bYsfAutolink; }

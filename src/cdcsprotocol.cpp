@@ -1418,3 +1418,27 @@ bool CDcsProtocol::IsValidPeerConnectAckPacket(const CBuffer &Buffer)
 
     return true;
 }
+
+// Experimental echo: only the original, still-linked local DCS client.
+bool CDcsProtocol::SendEchoFrame(const CDvHeaderPacket &header, const CDvFramePacket &frame,
+                                 uint32 seq, const CIp &ip, const CCallsign &call)
+{
+    CClients *clients = g_Reflector.GetClients();
+    int index = -1;
+    CClient *client;
+    bool allowed = false;
+    while ((client = clients->FindNextClient(ip, PROTOCOL_DCS, &index)) != NULL)
+    {
+        if (!client->IsPeer() && !client->IsAMaster() && client->GetCallsign() == call &&
+            client->GetReflectorModule() == header.GetRpt2Module())
+        { allowed = true; break; }
+    }
+    g_Reflector.ReleaseClients();
+    if (!allowed) return false;
+    CBuffer buffer;
+    if (frame.IsLastPacket()) EncodeDvLastPacket(header, frame, seq, &buffer);
+    else EncodeDvPacket(header, frame, seq, &buffer);
+    if (buffer.size() == 0) return false;
+    m_Socket.SendVoice(buffer, ip);
+    return true;
+}

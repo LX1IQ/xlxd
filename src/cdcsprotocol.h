@@ -114,6 +114,7 @@ public:
     bool UsesSplitThreads(void) const { return true; }
     void RxTask(void);
     void TxTask(void);
+    bool SendEchoFrame(const CDvHeaderPacket &, const CDvFramePacket &, uint32, const CIp &, const CCallsign &);
     
 protected:
     // queue helper

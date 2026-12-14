@@ -93,6 +93,11 @@ static const SConfigKey g_ConfigKeys[] =
 
     { "IMRS",      "AUTOLINK_MODULE",      KIND_MODULE,   false, IMRS_AUTOLINK_MODULE, NULL, 0, 0 },
 
+    { "ECHO",      "ENABLE", KIND_INT, true, 0, NULL, 0, 1 },
+    { "ECHO",      "MODULE", KIND_MODULE, true, 'Z', NULL, 0, 0 },
+    { "ECHO",      "MAX_RECORDING_SECONDS", KIND_INT, true, 60, NULL, 1, 120 },
+    { "ECHO",      "PLAYBACK_DELAY_MS", KIND_INT, true, 1000, NULL, 500, 5000 },
+
     { "JSON",      "ENABLE",               KIND_INT,      true,  JSON_ENABLE, NULL, 0, 1 },
     { "JSON",      "BIND_IP",              KIND_IP,       true,  0, JSON_BIND_IP, 0, 0 },
     { "JSON",      "APIKEY",               KIND_APIKEY,   true,  0, JSON_APIKEY, JSON_APIKEY_MIN, JSON_APIKEY_MAX },

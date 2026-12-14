@@ -98,6 +98,13 @@ public:
     bool TryBeginClose(void)                        { bool expected = false; return m_bClosing.compare_exchange_strong(expected, true); }
     void EndClose(void)                             { m_bClosing.store(false); }
     
+    // Echo reservation: caller holds stream lock.
+    bool ReserveEcho() { if (m_bOpen || m_bClosing || m_bEchoReserved) return false; m_bEchoReserved = true; return true; }
+    void ReleaseEcho() { m_bEchoReserved = false; }
+    bool IsEchoReserved() const { return m_bEchoReserved; }
+    const CCallsign &GetEchoOwnerCallsign() const { return m_EchoOwnerCallsign; }
+    bool IsDcsEchoSource() const { return m_bDcsEchoSource; }
+
     // get
     CClient         *GetOwnerClient(void)           { return m_OwnerClient; }
     void            SetOwnerClient(CClient *c)     { m_OwnerClient = c; }
@@ -117,6 +124,9 @@ public:
 
 protected:
     // data
+    bool m_bEchoReserved = false; // stream lock
+    CCallsign m_EchoOwnerCallsign;
+    bool m_bDcsEchoSource = false; // stream lock
     std::atomic<bool>   m_bOpen;
     std::atomic<bool>   m_bClosing;     // set true for the duration of CReflector::CloseStream
     std::atomic<bool>   m_bCodecPending; // true between Open() and AttachCodecStream()

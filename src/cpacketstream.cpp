@@ -51,13 +51,15 @@ bool CPacketStream::Open(const CDvHeaderPacket &DvHeader, CClient *client)
     bool ok = false;
 
     // not already open?
-    if ( !m_bOpen )
+    if ( !m_bOpen && !m_bEchoReserved )
     {
         // Phase 1 of a two-phase open: reserve the stream and record the
         // owner, but do NOT negotiate with the transcoder yet. The caller
         // (CReflector::OpenStream) finishes the handshake asynchronously
         // via AttachCodecStream(), releasing reflector locks during the
         // potentially slow AMBEd negotiation.
+        m_EchoOwnerCallsign = client->GetCallsign();
+        m_bDcsEchoSource = client->GetProtocol() == PROTOCOL_DCS && !client->IsPeer();
         m_bOpen = true;
         m_bCodecPending = true;
         m_uiStreamId = DvHeader.GetStreamId();

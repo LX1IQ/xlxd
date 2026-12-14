@@ -27,6 +27,9 @@
 #include "cconfig.h"
 #include <string.h>
 #include <chrono>
+#include <memory>
+#include <random>
+#include "cdcsprotocol.h"
 #include "creflector.h"
 #include "cgatekeeper.h"
 #include "cdmriddirfile.h"
@@ -771,6 +774,15 @@ void CReflector::RouterThread(CReflector *This, CPacketStream *streamIn)
 
     // get on input queue
     CPacket *packet;
+    const bool echo = g_Config.IsEchoEnabled() && uiModuleId == g_Config.GetEchoModule();
+    std::unique_ptr<CDvHeaderPacket> echoHeader;
+    std::vector<std::unique_ptr<CPacket>> echoFrames;
+    CIp echoIp;
+    CCallsign echoCall;
+    bool complete = false;
+    const size_t maxFrames = echo ? size_t(g_Config.GetEchoMaxSeconds()) * 50 + 1 : 0;
+    std::mt19937 rng;
+    if (echo) rng.seed(std::random_device{}());
 
     while ( !This->m_bStopThreads )
     {
@@ -786,7 +798,72 @@ void CReflector::RouterThread(CReflector *This, CPacketStream *streamIn)
         {
             packet = NULL;
         }
+        // Snapshot source identity under the stream lock; never retain a client pointer.
+        if (echo && packet && packet->IsDvHeader())
+        {
+            echoHeader.reset(); echoFrames.clear(); complete = false;
+            const CIp *ip = streamIn->GetOwnerIp();
+            if (streamIn->IsOpen() && streamIn->GetStreamId() == packet->GetStreamId() &&
+                streamIn->IsDcsEchoSource() && packet->IsLocalOrigin() && ip)
+            {
+                echoIp = *ip;
+                echoCall = streamIn->GetEchoOwnerCallsign();
+                echoHeader.reset(new CDvHeaderPacket(static_cast<const CDvHeaderPacket &>(*packet)));
+            }
+        }
+        bool reserved = echo && !packet && complete && streamIn->ReserveEcho();
         streamIn->Unlock();
+
+        if (echo && packet)
+        {
+            std::unique_ptr<CPacket> owned(packet);
+            if (echoHeader && !packet->IsDvHeader())
+            {
+                if (packet->GetStreamId() != echoHeader->GetStreamId() ||
+                    !packet->IsLocalOrigin() || complete || echoFrames.size() >= maxFrames ||
+                    (!packet->IsDvFrame() && !packet->IsLastPacket()))
+                { echoHeader.reset(); echoFrames.clear(); complete = false; }
+                else
+                {
+                    complete = packet->IsLastPacket();
+                    echoFrames.push_back(std::move(owned));
+                }
+            }
+            continue; // dedicated echo module never enters normal protocol fan-out
+        }
+        if (reserved)
+        {
+            // No stream/client locks held while waiting or sending.
+            struct Reservation { CPacketStream *s; ~Reservation() { s->Lock(); s->ReleaseEcho(); s->Unlock(); } } guard{streamIn};
+            auto *dcs = dynamic_cast<CDcsProtocol *>(This->m_Protocols.GetProtocol(PROTOCOL_DCS - 1));
+            auto wait = [&](int ms) {
+                for (int elapsed = 0; elapsed < ms && !This->m_bStopThreads; elapsed += 10)
+                    CTimePoint::TaskSleepFor(std::min(10, ms - elapsed));
+            };
+            wait(g_Config.GetEchoDelayMs());
+            if (dcs && echoHeader && echoFrames.size() > 1)
+            {
+                uint16 sid;
+                do { sid = uint16(std::uniform_int_distribution<unsigned>(1, 65535)(rng)); }
+                while (sid == echoHeader->GetStreamId());
+                echoHeader->SetStreamId(sid);
+                CCallsign rpt = dcs->GetReflectorCallsign(); rpt.SetModule(uiModuleId);
+                echoHeader->SetRpt2Callsign(rpt);
+                uint32 seq = 0;
+                for (auto &frame : echoFrames)
+                {
+                    if (This->m_bStopThreads) break;
+                    frame->SetStreamId(sid);
+                    frame->SetModuleId(uiModuleId);
+                    if (!dcs->SendEchoFrame(*echoHeader, static_cast<const CDvFramePacket &>(*frame), seq++, echoIp, echoCall)) break;
+                    wait(20);
+                }
+            }
+            echoHeader.reset(); echoFrames.clear(); complete = false;
+            continue;
+        }
+        if (echo && !packet && !complete && !streamIn->IsOpen())
+        { echoHeader.reset(); echoFrames.clear(); }
 
         // route it
         if ( packet != NULL )
