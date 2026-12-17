@@ -5,6 +5,9 @@
 //  Created for late-entry stream support.
 //  Copyright © 2025. All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -30,6 +33,7 @@
 #include "cdvframepacket.h"
 #include "cpacket.h"
 #include "ctimepoint.h"
+#include "cip.h"
 #include <deque>
 
 // Forward declarations
@@ -58,6 +62,14 @@ public:
     // lifecycle
     void Set(CDvHeaderPacket *header, CClient *client);
     void Clear(void);
+
+    // Native echo must never fall back to another sender by stream ID alone.
+    // Use values captured at admission, never dereference a borrowed client here.
+    bool MatchesSource(int protocol, const CIp *ip) const
+    {
+        return protocol == PROTOCOL_NONE ||
+            (protocol == m_SourceProtocol && ip && m_SourceIp == *ip);
+    }
 
     // state queries
     State GetState(void) const              { return m_State; }
@@ -94,6 +106,8 @@ private:
     CDvHeaderPacket        *m_Header;           // owned, heap-allocated
     CClient                *m_Client;           // NOT owned, borrowed pointer
     uint16                  m_uiStreamId;
+    int                     m_SourceProtocol = PROTOCOL_NONE;
+    CIp                     m_SourceIp;
     CTimePoint              m_CreatedTime;
     std::deque<CPacket *>   m_Frames;           // owned, heap-allocated
     CPacketStream          *m_PromotedStream;   // NOT owned, set during PROMOTED

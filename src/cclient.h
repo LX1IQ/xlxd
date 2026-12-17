@@ -6,6 +6,9 @@
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //  Copyright 2026 Andy Taylor (MW0MWZ)
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -31,6 +34,7 @@
 #include "ccallsign.h"
 #include "cbuffer.h"
 #include <random>
+#include <memory>
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // defines
@@ -41,6 +45,14 @@
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // class
+
+// One token per recording. A link change invalidates all outstanding copies.
+// Clients -> token is the only lock order. TX never needs Clients during I/O.
+struct CEchoLink
+{
+    std::mutex mutex;
+    std::atomic<bool> valid{true};
+};
 
 class CClient
 {
@@ -53,6 +65,23 @@ public:
     // destructor
     virtual ~CClient() {};
     
+    // Caller holds Clients. Reuse of the endpoint cannot revive an old token.
+    std::shared_ptr<CEchoLink> BeginEcho()
+    {
+        CancelEcho();
+        m_EchoLink = std::make_shared<CEchoLink>();
+        return m_EchoLink;
+    }
+    const std::shared_ptr<CEchoLink> &EchoLink() const { return m_EchoLink; }
+    void CancelEcho()
+    {
+        if (m_EchoLink)
+        {
+            std::lock_guard<std::mutex> lock(m_EchoLink->mutex);
+            m_EchoLink->valid = false;
+        }
+    }
+
     // operators
     bool operator ==(const CClient &) const;
     
@@ -115,6 +144,7 @@ public:
     virtual void GetJsonObject(char *, size_t);
 
 protected:
+    std::shared_ptr<CEchoLink> m_EchoLink;
     // data
     CCallsign   m_Callsign;
     CIp         m_Ip;

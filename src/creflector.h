@@ -6,6 +6,9 @@
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //  Copyright 2026 Andy Taylor (MW0MWZ)
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -27,6 +30,7 @@
 #define creflector_h
 
 #include <atomic>
+#include <deque>
 #include "cusers.h"
 #include "cclients.h"
 #include "cpeers.h"
@@ -77,6 +81,12 @@ public:
     CPeers   *GetPeers(void)                        { m_Peers.Lock(); return &m_Peers; }
     void      ReleasePeers(void)                    { m_Peers.Unlock(); }
     
+    bool IsEchoModule(char) const;
+    bool IsEchoStream(CPacketStream *);
+    bool IsEchoPlayback(uint16, int, const CIp &) const;
+    bool IsStopping() const { return m_bStopThreads; }
+    void FinishEcho();
+
     // stream opening & closing
     CPacketStream *OpenStream(CDvHeaderPacket *, CClient *);
     bool CloseStream(CPacketStream *);
@@ -96,9 +106,9 @@ public:
 
     // late entry support
     bool TryLateEntry(CDvHeaderPacket *, CClient *);
-    bool BufferPendingFrame(uint16 streamId, CPacket *frame);
-    CPacketStream *GetPromotedStream(uint16 streamId);
-    void CancelPendingEntry(uint16 streamId);
+    bool BufferPendingFrame(uint16 streamId, CPacket *frame, int protocol, const CIp *ip);
+    CPacketStream *GetPromotedStream(uint16 streamId, int protocol, const CIp *ip);
+    void CancelPendingEntry(uint16 streamId, int protocol, const CIp *ip);
     
     // users
     CUsers  *GetUsers(void)                         { m_Users.Lock(); return &m_Users; }
@@ -160,6 +170,23 @@ protected:
     CPeers          m_Peers;            // list of linked peers
     CProtocols      m_Protocols;        // list of supported protocol handlers
     
+    // Protected by the dedicated module stream lock until handed to TX.
+    std::unique_ptr<CEchoRecording> m_Echo;
+    // One active playback plus bounded grace for recent senders. Never
+    // hold this mutex while acquiring Clients, pending or stream locks.
+    struct EchoPlayback
+    {
+        uint16 id;
+        int protocol;
+        CIp ip;
+        std::chrono::steady_clock::time_point until;
+    };
+    mutable std::mutex m_EchoGuardMutex;
+    std::deque<EchoPlayback> m_EchoGuards;
+    void PruneEchoGuards();
+    void RouteEcho(CPacketStream *);
+    void ClearEcho();
+
     // queues
     std::array<CPacketStream, NB_OF_MODULES> m_Streams;
 

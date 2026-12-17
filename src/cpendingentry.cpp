@@ -5,6 +5,9 @@
 //  Created for late-entry stream support.
 //  Copyright © 2025. All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -55,6 +58,8 @@ void CPendingEntry::Set(CDvHeaderPacket *header, CClient *client)
     m_Header = header;              // take ownership
     m_Client = client;              // borrow pointer
     m_uiStreamId = header->GetStreamId();
+    m_SourceProtocol = client->GetProtocol();
+    m_SourceIp = client->GetIp();
     m_PromotedStream = NULL;
     m_CreatedTime.Now();
 }

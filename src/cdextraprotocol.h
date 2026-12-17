@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 01/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -124,6 +127,8 @@ public:
     void TxTask(void);
 
 protected:
+    int NativeEchoProtocol() const override { return PROTOCOL_DEXTRA; }
+    bool PlayEchoFrame(const CEchoRecording &, bool, bool) override;
     // queue helper
     void HandleQueue(void);
     void RefreshClientCache(int iModId);

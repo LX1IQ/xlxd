@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 01/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -69,6 +72,23 @@
 ////////////////////////////////////////////////////////////////////////////////////////
 // class
 
+// One bounded native recording. Ownership passes from the module router
+// to the originating protocol TX task, never to the broadcast queue.
+struct CEchoRecording
+{
+    explicit CEchoRecording(CClient &client, const CDvHeaderPacket &packet)
+        : link(client.BeginEcho()), protocol(client.GetProtocol()), ip(client.GetIp()),
+          call(client.GetCallsign()), header(packet) {}
+    std::shared_ptr<CEchoLink> link;
+    int protocol;
+    CIp ip;
+    CCallsign call;
+    CDvHeaderPacket header;
+    std::vector<std::unique_ptr<CDvFramePacket>> frames;
+    size_t index = 0;
+    std::chrono::steady_clock::time_point due;
+};
+
 class CProtocol
 {
 public:
@@ -100,6 +120,29 @@ public:
     virtual void TxTask(void);
     
 protected:
+    // RX only. DCS embeds a header in every frame and DPlus repeats
+    // headers. Do not start a second recording from an interrupted tail.
+    struct InterruptedEcho
+    {
+        uint16 id;
+        CIp ip;
+        CTimePoint last;
+    };
+    std::vector<InterruptedEcho> m_InterruptedEchoes;
+    void IgnoreEchoTail(uint16, const CIp &);
+    bool TryNativeLateEntry(CDvHeaderPacket *, CClient *);
+    virtual int NativeEchoProtocol() const { return PROTOCOL_NONE; }
+    int EchoSourceProtocol() const;
+    bool DropNativeHeader(const CDvHeaderPacket &, const CIp &);
+    bool DropEchoPacket(uint16, const CIp *);
+
+    friend class CReflector;
+    void QueueEcho(std::unique_ptr<CEchoRecording>);
+    void WaitAndPlayEcho();
+    bool SendEcho(const CEchoRecording &, const CBuffer &);
+    virtual bool PlayEchoFrame(const CEchoRecording &, bool, bool) { return false; }
+    std::unique_ptr<CEchoRecording> m_Echo; // published under m_QueueCondMutex
+
     // packet encoding helpers
     virtual bool EncodeDvPacket(const CPacket &, CBuffer *) const;
     virtual bool EncodeDvHeaderPacket(const CDvHeaderPacket &, CBuffer *) const         { return false; }

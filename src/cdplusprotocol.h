@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 01/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -119,7 +122,10 @@ protected:
     // echo detection helper
     bool IsEchoOfOutboundStream(uint16 streamId, const CIp &ip);
 
-    void SendDvHeaderCached(CDvHeaderPacket *, const CDplusCachedClient &);
+    bool SendDvHeaderCached(const CDvHeaderPacket *, const CDplusCachedClient &,
+                            const CEchoRecording * = NULL);
+    int NativeEchoProtocol() const override { return PROTOCOL_DPLUS; }
+    bool PlayEchoFrame(const CEchoRecording &, bool, bool) override;
 
     // pending ack helpers
     void HandlePendingAcks(void);

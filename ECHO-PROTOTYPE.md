@@ -1,43 +1,104 @@
-# Native echo prototype — review only
+# Native D-Star echo — experimental alpha
 
-Base: upstream XLXD 2.7.2, archive commit 5428e412f15df6c4a3d6504069d94526f66ccd42.
-This is an experimental proposal, not a release. Existing GPL notices retained.
-No external XLXEcho source was incorporated.
+XLXD can record a local **DCS, DExtra or DPlus** transmission and play it
+back only to the originating client. Playback preserves native AMBE voice
+and slow data without transcoding. Other protocols and reflector interlinks
+cannot use echo. Validation so far is offline only. Keep echo disabled in
+production pending hardware and RF testing.
 
-## Scope
-Local DCS/D-STAR only. A dedicated module suppresses normal protocol fan-out;
-other modes and peer-originated streams on that module are not replayed.
-Record the routed header and frames, require a terminal frame, discard incomplete
-or oversized recordings, wait for the input stream to close, reserve the module,
-then replay at nominal 20 ms intervals to the original still-linked local DCS
-client only. The DCS encoder is reused, without the normal peer forwarding path.
-No disk recordings. Fresh nonzero playback stream ID, distinct from input ID;
-not globally collision-checked. No new transcoding implementation.
+This is an experimental extension of the DCS prototype at `4580e45` on
+`feature/native-echo`. The base is upstream XLXD 2.7.2, archive commit
+`5428e412f15df6c4a3d6504069d94526f66ccd42`. Existing GPL notices are retained.
+No external XLXEcho source was incorporated. The version remains 2.7.2.
 
 ## Configuration
-[ECHO] ENABLE=0 by default; MODULE=Z; MAX_RECORDING_SECONDS=60 (1–120);
-PLAYBACK_DELAY_MS=1000 (500–5000). Restart required. Do not interlink this module.
-Do not enable on production until reviewed and tested. Existing normal modules
-retain their existing routing path. Other protocols are intentionally unsupported
-on the dedicated echo module in this prototype.
 
-## Validation
-Full source build using the existing C++11 makefile succeeded in the review
-container. No RF, live network, sanitizer or concurrency tests were performed.
-No production deployment. Version remains 2.7.2 to avoid implying a release.
+Echo is disabled by default. These startup settings require a restart.
 
-## Review and test checklist
-- Verify stream ownership snapshot and close/reservation/late-entry interactions,
-  including concurrent new headers and pending promotion during playback.
-- Verify direct DCS socket sends from router thread are safe alongside TX/RX.
-- Test same-client playback, unlink/relink, peer input, other protocols, missing
-  last frame, overlong stream, empty transmission, shutdown during replay.
-- Verify DCS sequence, slow data, callsign/header identity and stream ID behavior
-  on real hotspots/repeaters. Review whether playback should use a reflector
-  identity instead of the recorded sender identity. Check timing drift and
-  whether the original gateway has returned to receive mode.
-- Test with ASan/UBSan and TSan separately; verify disabled-mode regression.
-- Review rate limiting, client identity reuse, late-entry cleanup, and policy
-  for other clients during recording/playback before enabling publicly.
-- Extend to DExtra/DPlus/DMR/YSF only after protocol-specific egress and peer
-  exclusion are designed and tested. No claim of multi-protocol support yet.
+```ini
+[ECHO]
+ENABLE=0
+MODULE=Z
+MAX_RECORDING_SECONDS=60
+PLAYBACK_DELAY_MS=1000
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `ENABLE` | Use `0` for normal operation or `1` for isolated echo testing. |
+| `MODULE` | Choose one available module letter dedicated to echo. |
+| `MAX_RECORDING_SECONDS` | Limit each recording to 1–120 seconds. |
+| `PLAYBACK_DELAY_MS` | Wait 500–5000 ms after stream close before playback. |
+
+Do not interlink the selected module or use it for ordinary QSOs while
+echo is enabled. Only one recording or playback can occupy it at a time.
+
+## Operation
+
+Only a linked local DCS, DExtra or DPlus client can record. The original
+protocol and exact UDP endpoint must identify one client. Existing gatekeeper
+and protocol checks still apply. DPlus learns the reflector module when the
+client becomes master. No external registration or codec channel is needed.
+
+With echo enabled, native stream lookup checks the UDP port as well as the
+address, including for ordinary traffic. Pending and promoted entries also
+check the protocol and endpoint. Conflicting echo and ordinary destinations
+on the same link and stream ID cause the ambiguous input to be discarded.
+Clients that change source ports should establish a new link.
+
+The module is reserved from stream admission through the end of playback.
+Competing transmissions receive no late entry. The echo path attaches a null
+codec immediately and never requests AMBEd. The module router consumes the
+private queue exclusively. No copy enters the ordinary client or peer queues.
+
+The admission header and original D-Star voice packets stay in memory.
+A steady-clock deadline runs from admission. A second limit allows 50 voice
+frames per configured second and one terminal frame. Both limits apply before
+queue growth. Empty, incomplete, expired or over-limit recordings are discarded.
+The terminal frame must arrive before the deadline. The input RX task closes
+the stream on EOT, inactivity, cancellation or expiry.
+
+After close, the originating protocol TX task takes the recording, waits the
+configured delay and sends one voice frame per nominal 20 ms. Normal TX work
+continues between frames. Playback has a fresh stream ID and protocol RPT2.
+Native voice and slow data pass through unchanged. Each encoder supplies its
+own end marker.
+
+- DCS includes the header in each packet and generates a new sequence and
+  text tail, as in the original direct echo path.
+- DExtra sends five initial XRF headers.
+- DPlus uses the existing REF/XRF client rules and repeats the header every
+  21 voice frames.
+
+A per-recording link token distinguishes reconnects even at the same address,
+port and callsign. Unlink, repeated login, replacement, a new transmission
+accepted on another module, loss of eligibility, send failure or shutdown
+cancels playback. A recognized local reconnect invalidates the old token
+before the reply, even for a module change or a DPlus connect before login.
+The destination is never selected from the broadcast cache.
+A local UDP link cannot establish who physically receives the RF retransmission.
+
+Returned playback IDs are filtered for the original protocol and endpoint
+during delay and playback and for up to 1.6 seconds afterwards. The history
+holds at most one entry per compiled module in total, evicting the oldest
+first. Reusing an ID on the same link within this interval can suppress a
+legitimate transmission. A different endpoint can use the same playback ID.
+
+## Known limitations and validation
+
+The reflector cannot detect silent reuse of a UDP endpoint or recall
+datagrams already sent. Playback filtering cannot stop a loop returning
+through a different endpoint. DPlus echo keeps a 21-frame header cadence
+across the legacy eight-bit counter rollover and omits a repeat after EOT.
+Historical receivers may handle these boundaries differently.
+
+Offline memory checks covered repeated recording and cancellation cycles.
+Full daemon shutdown and concurrent peer cleanup during stream close remain
+unverified. Live AMBEd operation on ordinary modules also needs testing.
+
+Offline tests use synthetic packets, in-memory send capture and no live
+reflector. Hardware receive turnaround, real network timing, socket platform
+support for per-message IP_TOS, and receiver behavior under loss still need
+independent validation. Test native DCS, DExtra revisions and DPlus REF/XRF
+clients, including unlink during playback and other clients on the module.
+Verify module isolation before any separately authorized live testing.

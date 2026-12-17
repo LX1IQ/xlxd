@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 06/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -51,15 +54,13 @@ bool CPacketStream::Open(const CDvHeaderPacket &DvHeader, CClient *client)
     bool ok = false;
 
     // not already open?
-    if ( !m_bOpen && !m_bEchoReserved )
+    if ( !m_bOpen && !IsEchoReserved() )
     {
         // Phase 1 of a two-phase open: reserve the stream and record the
         // owner, but do NOT negotiate with the transcoder yet. The caller
         // (CReflector::OpenStream) finishes the handshake asynchronously
         // via AttachCodecStream(), releasing reflector locks during the
         // potentially slow AMBEd negotiation.
-        m_EchoOwnerCallsign = client->GetCallsign();
-        m_bDcsEchoSource = client->GetProtocol() == PROTOCOL_DCS && !client->IsPeer();
         m_bOpen = true;
         m_bCodecPending = true;
         m_uiStreamId = DvHeader.GetStreamId();
@@ -203,6 +204,15 @@ void CPacketStream::Close(void)
 
 void CPacketStream::Push(CPacket *Packet)
 {
+    if (IsEchoReserved() && (!m_bOpen || m_bClosing || EchoExpired() ||
+        !Packet->IsDvFrame() || !Packet->IsLocalOrigin() ||
+        Packet->GetStreamId() != m_uiStreamId ||
+        m_uiPacketCntr >= m_EchoLimit + (Packet->IsLastPacket() ? 1U : 0U)))
+    {
+        m_EchoLink->valid = false;
+        delete Packet;
+        return;
+    }
     // update stream dependent packet data
     m_LastPacketTime.Now();
     Packet->UpdatePids(m_uiPacketCntr);

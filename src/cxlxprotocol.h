@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 28/01/2016.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -54,6 +57,9 @@ public:
     void Task(void);
     
 protected:
+    // Do not inherit local DExtra echo routing for XLX interlinks.
+    int NativeEchoProtocol() const override { return PROTOCOL_NONE; }
+
     // queue helper
     void HandleQueue(void);
     

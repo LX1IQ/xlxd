@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 06/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -98,12 +101,22 @@ public:
     bool TryBeginClose(void)                        { bool expected = false; return m_bClosing.compare_exchange_strong(expected, true); }
     void EndClose(void)                             { m_bClosing.store(false); }
     
-    // Echo reservation: caller holds stream lock.
-    bool ReserveEcho() { if (m_bOpen || m_bClosing || m_bEchoReserved) return false; m_bEchoReserved = true; return true; }
-    void ReleaseEcho() { m_bEchoReserved = false; }
-    bool IsEchoReserved() const { return m_bEchoReserved; }
-    const CCallsign &GetEchoOwnerCallsign() const { return m_EchoOwnerCallsign; }
-    bool IsDcsEchoSource() const { return m_bDcsEchoSource; }
+    // Hold the dedicated module continuously from admission through TX completion.
+    // Caller holds the stream lock. Bound ingress even if the router is delayed.
+    void BeginEcho(int seconds, const std::shared_ptr<CEchoLink> &link)
+    {
+        m_EchoLink = link;
+        m_EchoLimit = seconds * 50;
+        m_EchoDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    }
+    void ReleaseEcho() { m_EchoLink.reset(); }
+    bool IsEchoReserved() const { return bool(m_EchoLink); }
+    bool EchoExpired() const
+    {
+        return m_EchoLink && (!m_EchoLink->valid ||
+            std::chrono::steady_clock::now() >= m_EchoDeadline);
+    }
+    bool EchoClosed() const { return !m_bOpen && !m_bClosing; }
 
     // get
     CClient         *GetOwnerClient(void)           { return m_OwnerClient; }
@@ -124,9 +137,9 @@ public:
 
 protected:
     // data
-    bool m_bEchoReserved = false; // stream lock
-    CCallsign m_EchoOwnerCallsign;
-    bool m_bDcsEchoSource = false; // stream lock
+    std::shared_ptr<CEchoLink> m_EchoLink;
+    uint32 m_EchoLimit = 0;
+    std::chrono::steady_clock::time_point m_EchoDeadline;
     std::atomic<bool>   m_bOpen;
     std::atomic<bool>   m_bClosing;     // set true for the duration of CReflector::CloseStream
     std::atomic<bool>   m_bCodecPending; // true between Open() and AttachCodecStream()

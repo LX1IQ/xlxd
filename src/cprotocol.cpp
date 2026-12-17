@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 01/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -23,7 +26,8 @@
 // ----------------------------------------------------------------------------
 
 #include "main.h"
-#include <string.h>
+#include "cconfig.h"
+#include <cstring>
 #include <chrono>
 #include <future>
 #include <random>
@@ -146,6 +150,11 @@ void CProtocol::Close(void)
     m_bStopTxThread = true;
     m_QueueCondVar.notify_one();
     JoinWithTimeout(m_pTxThread, 5000, "TX");
+    if (m_Echo)
+    {
+        m_Echo.reset();
+        g_Reflector.FinishEcho();
+    }
 }
 
 
@@ -190,7 +199,82 @@ void CProtocol::TxThread(CProtocol *This)
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
-// default TX task — condition variable wait + HandleQueue
+// Private native D-Star playback
+
+void CProtocol::QueueEcho(std::unique_ptr<CEchoRecording> recording)
+{
+    std::lock_guard<std::mutex> lock(m_QueueCondMutex);
+    recording->due = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(g_Config.GetEchoDelayMs());
+    m_Echo = std::move(recording);
+    m_QueueCondVar.notify_one();
+}
+
+// Called only by the native protocol TX tasks. Keep servicing the ordinary
+// queue and keepalives during the delay and between individual voice frames.
+void CProtocol::WaitAndPlayEcho()
+{
+    using namespace std::chrono;
+    std::unique_lock<std::mutex> lock(m_QueueCondMutex);
+    auto wake = steady_clock::now() + milliseconds(20);
+    if (m_Echo) wake = std::min(wake, m_Echo->due);
+    m_QueueCondVar.wait_until(lock, wake);
+    if (!m_Echo) return;
+
+    CEchoRecording &echo = *m_Echo;
+    bool active = echo.link->valid && !m_bStopTxThread && !g_Reflector.IsStopping();
+    if (active && steady_clock::now() < echo.due) return;
+    if (active)
+    {
+        CClients *clients = g_Reflector.GetClients();
+        CClient *client = clients->FindClient(echo.ip, echo.protocol);
+        bool allowed = client && client->EchoLink() == echo.link && !client->IsPeer() &&
+            !client->IsAMaster() && client->IsAlive() && client->GetCallsign() == echo.call &&
+            client->GetReflectorModule() == echo.header.GetRpt2Module();
+        bool dongle = allowed && client->IsDextraDongle();
+        bool known = allowed && client->HasModule();
+        g_Reflector.ReleaseClients();
+
+        auto &frame = *echo.frames[echo.index];
+        frame.SetStreamId(echo.header.GetStreamId());
+        frame.SetModuleId(echo.header.GetRpt2Module());
+        if (allowed && PlayEchoFrame(echo, dongle, known) && ++echo.index < echo.frames.size())
+        {
+            echo.due += milliseconds(20);
+            auto now = steady_clock::now();
+            if (echo.due <= now) echo.due = now + milliseconds(20);
+            return;
+        }
+    }
+    m_Echo.reset();
+    g_Reflector.FinishEcho();
+}
+
+bool CProtocol::SendEcho(const CEchoRecording &echo, const CBuffer &buffer)
+{
+    // Serialize only with link invalidation. Per-message TOS avoids touching
+    // the socket-wide TOS cache shared with RX signalling. Never block unlink.
+    CIp destination(echo.ip);
+    iovec data{const_cast<uint8 *>(buffer.data()), buffer.size()};
+    alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))] = {};
+    msghdr msg = {};
+    msg.msg_name = destination.GetSockAddr();
+    msg.msg_namelen = sizeof(sockaddr_in);
+    msg.msg_iov = &data;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    cmsghdr *tos = CMSG_FIRSTHDR(&msg);
+    tos->cmsg_level = IPPROTO_IP;
+    tos->cmsg_type = IP_TOS;
+    tos->cmsg_len = CMSG_LEN(sizeof(int));
+    int value = std::max(0, g_Config.GetVoiceTos());
+    std::memcpy(CMSG_DATA(tos), &value, sizeof(value));
+
+    std::lock_guard<std::mutex> lock(echo.link->mutex);
+    return echo.link->valid && !m_bStopTxThread && !g_Reflector.IsStopping() &&
+        !buffer.empty() && sendmsg(m_Socket.GetSocket(), &msg, MSG_DONTWAIT) == ssize_t(buffer.size());
+}
 
 void CProtocol::TxTask(void)
 {
@@ -234,14 +318,93 @@ bool CProtocol::EncodeDvPacket(const CPacket &packet, CBuffer *buffer) const
 ////////////////////////////////////////////////////////////////////////////////////////
 // streams helpers
 
+// Never put a rejected private transmission into the shared late-entry
+// buffer. Remember its endpoint, since subsequent voice packets may have
+// no module information. Keep only a small, bounded RX history.
+bool CProtocol::TryNativeLateEntry(CDvHeaderPacket *header, CClient *client)
+{
+    if (!g_Reflector.IsEchoModule(header->GetRpt2Module()))
+        return g_Reflector.TryLateEntry(header, client);
+    IgnoreEchoTail(header->GetStreamId(), client->GetIp());
+    return false;
+}
+
+void CProtocol::IgnoreEchoTail(uint16 sid, const CIp &ip)
+{
+    if (m_InterruptedEchoes.size() >= NB_OF_MODULES)
+        m_InterruptedEchoes.erase(m_InterruptedEchoes.begin());
+    m_InterruptedEchoes.push_back({sid, ip, CTimePoint()});
+}
+
+int CProtocol::EchoSourceProtocol() const
+{
+    return g_Config.IsEchoEnabled() ? NativeEchoProtocol() : PROTOCOL_NONE;
+}
+
+// Resolve the effective module before treating a header as a repeat. DCS
+// and revision 2 XRF links select it from the link. Local DPlus learns it
+// from RPT2. A conflicting repeat cannot safely identify subsequent voice.
+bool CProtocol::DropNativeHeader(const CDvHeaderPacket &header, const CIp &ip)
+{
+    const int protocol = EchoSourceProtocol();
+    if (protocol == PROTOCOL_NONE) return false;
+    const uint16 sid = header.GetStreamId();
+    if (DropEchoPacket(sid, &ip)) return true;
+
+    CClients *clients = g_Reflector.GetClients();
+    int index = -1;
+    bool ordinary = false, echo = false;
+    while (CClient *client = clients->FindNextClient(ip, protocol, &index))
+    {
+        bool linked = protocol == PROTOCOL_DCS || client->IsPeer() ||
+            (protocol == PROTOCOL_DEXTRA && client->GetProtocolRevision() == 2);
+        char module = linked ? client->GetReflectorModule() : header.GetRpt2Module();
+        if (g_Reflector.IsEchoModule(module)) echo = true;
+        else ordinary = true;
+    }
+    g_Reflector.ReleaseClients();
+
+    CPacketStream *current = GetStream(sid, &ip);
+    if ((echo && ordinary) || (current && g_Reflector.IsEchoStream(current) != echo))
+    {
+        IgnoreEchoTail(sid, ip);
+        return true;
+    }
+    return false;
+}
+
+bool CProtocol::DropEchoPacket(uint16 sid, const CIp *ip)
+{
+    const int protocol = EchoSourceProtocol();
+    if (protocol == PROTOCOL_NONE) return false;
+    if (ip && g_Reflector.IsEchoPlayback(sid, protocol, *ip)) return true;
+    for (auto it = m_InterruptedEchoes.begin(); it != m_InterruptedEchoes.end(); )
+    {
+        if (it->last.DurationSinceNow() >= STREAM_TIMEOUT)
+            it = m_InterruptedEchoes.erase(it);
+        else if (ip && sid == it->id && *ip == it->ip)
+        {
+            it->last.Now();
+            return true;
+        }
+        else ++it;
+    }
+    return false;
+}
+
 void CProtocol::OnDvFramePacketIn(CDvFramePacket *Frame, const CIp *Ip)
 {
+    if (DropEchoPacket(Frame->GetStreamId(), Ip))
+    {
+        delete Frame;
+        return;
+    }
     // find the stream
     CPacketStream *stream = GetStream(Frame->GetStreamId(), Ip);
     if ( stream == NULL )
     {
         // try late entry buffering
-        if ( !g_Reflector.BufferPendingFrame(Frame->GetStreamId(), Frame) )
+        if ( !g_Reflector.BufferPendingFrame(Frame->GetStreamId(), Frame, EchoSourceProtocol(), Ip) )
         {
             delete Frame;
         }
@@ -257,12 +420,17 @@ void CProtocol::OnDvFramePacketIn(CDvFramePacket *Frame, const CIp *Ip)
 
 void CProtocol::OnDvLastFramePacketIn(CDvLastFramePacket *Frame, const CIp *Ip)
 {
+    if (DropEchoPacket(Frame->GetStreamId(), Ip))
+    {
+        delete Frame;
+        return;
+    }
     // find the stream
     CPacketStream *stream = GetStream(Frame->GetStreamId(), Ip);
     if ( stream == NULL )
     {
         // check if this is for a promoted late-entry stream
-        stream = g_Reflector.GetPromotedStream(Frame->GetStreamId());
+        stream = g_Reflector.GetPromotedStream(Frame->GetStreamId(), EchoSourceProtocol(), Ip);
         if ( stream != NULL )
         {
             // handle last frame and close the promoted stream
@@ -272,7 +440,7 @@ void CProtocol::OnDvLastFramePacketIn(CDvLastFramePacket *Frame, const CIp *Ip)
         else
         {
             // check if pending (not yet promoted) — cancel it
-            g_Reflector.CancelPendingEntry(Frame->GetStreamId());
+            g_Reflector.CancelPendingEntry(Frame->GetStreamId(), EchoSourceProtocol(), Ip);
             delete Frame;
         }
     }
@@ -318,6 +486,14 @@ CPacketStream *CProtocol::GetStream(uint16 uiStreamId, const CIp *Ip)
     {
         if ( m_Streams[i]->GetStreamId() == uiStreamId )
         {
+            // With private echo enabled, both sides of a native collision
+            // must match by endpoint, even if the ordinary stream came first.
+            if (EchoSourceProtocol() != PROTOCOL_NONE)
+            {
+                const CIp *owner = m_Streams[i]->GetOwnerIp();
+                if (Ip && owner && *owner == *Ip) return m_Streams[i];
+                continue;
+            }
             // if Ip is NULL, accept any stream with matching streamId
             // otherwise, also check if IP address matches (ignore port, as some
             // protocols like NXDN may send packets from different source ports)
@@ -394,8 +570,12 @@ void CProtocol::CheckStreamsTimeout(void)
     {
         // time out ?
         m_Streams[i]->Lock();
-        if ( m_Streams[i]->IsExpired() )
+        if ( m_Streams[i]->IsExpired() || m_Streams[i]->EchoExpired() )
         {
+            if (m_Streams[i]->IsEchoReserved() && m_Streams[i]->GetOwnerIp())
+            {
+                IgnoreEchoTail(m_Streams[i]->GetStreamId(), *m_Streams[i]->GetOwnerIp());
+            }
             // yes, close it
             m_Streams[i]->Unlock();
             g_Reflector.CloseStream(m_Streams[i]);

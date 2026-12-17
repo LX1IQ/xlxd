@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 01/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -178,6 +181,7 @@ void CDextraProtocol::RxTask(void)
                 bool alreadyConnected = false;
                 {
                     CClients *clients = g_Reflector.GetClients();
+                    clients->CancelEndpointEcho(Ip, PROTOCOL_DEXTRA);
                     CClient *existing = clients->FindClient(Ip, PROTOCOL_DEXTRA, ToLinkModule);
                     if ( existing != NULL )
                     {
@@ -401,11 +405,7 @@ void CDextraProtocol::RxTask(void)
 
 void CDextraProtocol::TxTask(void)
 {
-    // wait for queue notification or 20ms timeout
-    {
-        std::unique_lock<std::mutex> lk(m_QueueCondMutex);
-        m_QueueCondVar.wait_for(lk, std::chrono::milliseconds(20));
-    }
+    WaitAndPlayEcho();
 
     // handle queue from reflector
     HandleQueue();
@@ -625,6 +625,20 @@ bool CDextraProtocol::IsEchoOfOutboundStream(uint16 streamId, const CIp &ip)
     return false;
 }
 
+// Preserve the five initial DSVT headers without publishing to the
+// late-join cache or the normal client and peer distribution paths.
+bool CDextraProtocol::PlayEchoFrame(const CEchoRecording &echo, bool, bool)
+{
+    CBuffer buffer;
+    if (echo.index == 0)
+    {
+        if (!EncodeDvHeaderPacket(echo.header, &buffer)) return false;
+        for (int i = 0; i < 5; ++i)
+            if (!SendEcho(echo, buffer)) return false;
+    }
+    return EncodeDvPacket(*echo.frames[echo.index], &buffer) && SendEcho(echo, buffer);
+}
+
 void CDextraProtocol::HandleQueue(void)
 {
     // drain queue quickly while holding lock
@@ -809,6 +823,12 @@ bool CDextraProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
 {
     bool newstream = false;
 
+    if (DropNativeHeader(*Header, Ip))
+    {
+        delete Header;
+        return false;
+    }
+
     // set default suffix if not already set
     if ( !Header->HasMySuffix() )
     {
@@ -869,7 +889,7 @@ bool CDextraProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
                 newstream = true;
                 Header = NULL;
             }
-            else if ( g_Reflector.TryLateEntry(Header, client) )
+            else if ( TryNativeLateEntry(Header, client) )
             {
                 Header = NULL;  // ownership transferred
             }

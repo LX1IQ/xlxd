@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 07/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -150,7 +153,8 @@ void CDcsProtocol::RxTask(void)
                         if ( client != NULL )
                         {
                             int iModId = g_Reflector.GetModuleIndex(client->GetReflectorModule());
-                            if ( iModId >= 0 && iModId < NB_OF_MODULES )
+                            if ( iModId >= 0 && iModId < NB_OF_MODULES &&
+                                !g_Reflector.IsEchoModule(client->GetReflectorModule()) )
                             {
                                 std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
                                 ::memcpy(m_StreamsCache[iModId].m_uiDcsTail, Buffer.data() + 58, 42);
@@ -184,6 +188,7 @@ void CDcsProtocol::RxTask(void)
             bool alreadyConnected = false;
             {
                 CClients *clients = g_Reflector.GetClients();
+                clients->CancelEndpointEcho(Ip, PROTOCOL_DCS);
                 CClient *existing = clients->FindClient(Ip, PROTOCOL_DCS, ToLinkModule);
                 if ( existing != NULL )
                 {
@@ -462,11 +467,7 @@ void CDcsProtocol::RxTask(void)
 
 void CDcsProtocol::TxTask(void)
 {
-    // wait for queue notification or 20ms timeout
-    {
-        std::unique_lock<std::mutex> lk(m_QueueCondMutex);
-        m_QueueCondVar.wait_for(lk, std::chrono::milliseconds(20));
-    }
+    WaitAndPlayEcho();
 
     // handle queue from reflector
     HandleQueue();
@@ -503,6 +504,12 @@ void CDcsProtocol::TxTask(void)
 bool CDcsProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
 {
     bool newstream = false;
+
+    if (DropNativeHeader(*Header, Ip))
+    {
+        delete Header;
+        return false;
+    }
 
     // set default suffix if not already set
     if ( !Header->HasMySuffix() )
@@ -561,7 +568,7 @@ bool CDcsProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
                 newstream = true;
                 Header = NULL;
             }
-            else if ( g_Reflector.TryLateEntry(Header, client) )
+            else if ( TryNativeLateEntry(Header, client) )
             {
                 Header = NULL;  // ownership transferred
             }
@@ -952,22 +959,25 @@ bool CDcsProtocol::IsValidDvPacket(const CBuffer &Buffer, CDvHeaderPacket **head
     
     if ( (Buffer.size() >= 100) && (Buffer.Compare(tag, sizeof(tag)) == 0) )
     {
-        // get the header
+        // The native stream ID starts at odd offset 43. Copy its wire bytes
+        // once so the header, voice and EOT use the same aligned value.
+        uint16 streamId;
+        ::memcpy(&streamId, Buffer.data() + 43, sizeof(streamId));
         *header = new CDvHeaderPacket((struct dstar_header *)&(Buffer.data()[4]),
-                                     *((uint16 *)&(Buffer.data()[43])), 0x80);
+                                     streamId, 0x80);
         
         // get the frame
         if ( ((Buffer.data()[45]) & 0x40) != 0 )
         {
             // it's the last frame
             *frame = new CDvLastFramePacket((struct dstar_dvframe *)&(Buffer.data()[46]),
-                                             *((uint16 *)&(Buffer.data()[43])), Buffer.data()[45] & 0x1F);
+                                             streamId, Buffer.data()[45] & 0x1F);
         }
         else
         {
             // it's a regular DV frame
             *frame = new CDvFramePacket((struct dstar_dvframe *)&(Buffer.data()[46]),
-                                         *((uint16 *)&(Buffer.data()[43])), Buffer.data()[45]);
+                                         streamId, Buffer.data()[45]);
         }
         
         // check validity of packets
@@ -1419,26 +1429,12 @@ bool CDcsProtocol::IsValidPeerConnectAckPacket(const CBuffer &Buffer)
     return true;
 }
 
-// Experimental echo: only the original, still-linked local DCS client.
-bool CDcsProtocol::SendEchoFrame(const CDvHeaderPacket &header, const CDvFramePacket &frame,
-                                 uint32 seq, const CIp &ip, const CCallsign &call)
+// The DCS header travels in each packet. Never use the shared module tail.
+bool CDcsProtocol::PlayEchoFrame(const CEchoRecording &echo, bool, bool)
 {
-    CClients *clients = g_Reflector.GetClients();
-    int index = -1;
-    CClient *client;
-    bool allowed = false;
-    while ((client = clients->FindNextClient(ip, PROTOCOL_DCS, &index)) != NULL)
-    {
-        if (!client->IsPeer() && !client->IsAMaster() && client->GetCallsign() == call &&
-            client->GetReflectorModule() == header.GetRpt2Module())
-        { allowed = true; break; }
-    }
-    g_Reflector.ReleaseClients();
-    if (!allowed) return false;
+    const CDvFramePacket &frame = *echo.frames[echo.index];
     CBuffer buffer;
-    if (frame.IsLastPacket()) EncodeDvLastPacket(header, frame, seq, &buffer);
-    else EncodeDvPacket(header, frame, seq, &buffer);
-    if (buffer.size() == 0) return false;
-    m_Socket.SendVoice(buffer, ip);
-    return true;
+    if (frame.IsLastPacket()) EncodeDvLastPacket(echo.header, frame, echo.index, &buffer);
+    else EncodeDvPacket(echo.header, frame, echo.index, &buffer);
+    return SendEcho(echo, buffer);
 }

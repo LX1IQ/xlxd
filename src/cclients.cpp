@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 31/10/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -23,6 +26,7 @@
 // ----------------------------------------------------------------------------
 
 #include "main.h"
+#include "cconfig.h"
 #include "creflector.h"
 #include "cclients.h"
 
@@ -56,8 +60,20 @@ CClients::~CClients()
 ////////////////////////////////////////////////////////////////////////////////////////
 // manage Clients
 
+// Caller holds Clients. A reconnect can change modules before the delayed
+// link ACK. Invalidate the previous recording at the first local request.
+void CClients::CancelEndpointEcho(const CIp &ip, int protocol)
+{
+    if (!g_Config.IsEchoEnabled()) return;
+    int index = -1;
+    while (CClient *client = FindNextClient(ip, protocol, &index))
+        if (!client->IsPeer()) client->CancelEcho();
+}
+
 void CClients::AddClient(CClient *client)
 {
+    CancelEndpointEcho(client->GetIp(), client->GetProtocol());
+
     // first check if client already exists
     bool found = false;
     for ( int i = 0; (i < m_Clients.size()) && !found; i++ )
@@ -105,6 +121,21 @@ void CClients::RemoveClient(CClient *client)
         // compare objetc pointers
         if ( (m_Clients[i]) ==  client )
         {
+            client->CancelEcho();
+            // The RX thread will close an interrupted recording. Detach
+            // this master before deletion so a reconnect gets a fresh identity.
+            if (client->EchoLink() && client->IsAMaster() &&
+                g_Reflector.IsEchoModule(client->GetReflectorModule()))
+            {
+                auto *stream = g_Reflector.GetStream(client->GetReflectorModule());
+                stream->Lock();
+                if (stream->GetOwnerClient() == client)
+                {
+                    stream->SetOwnerClient(NULL);
+                    client->NotAMaster();
+                }
+                stream->Unlock();
+            }
             // found it !
             if ( !m_Clients[i]->IsAMaster() )
             {

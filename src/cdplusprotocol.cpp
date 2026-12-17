@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 01/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -230,6 +233,8 @@ void CDplusProtocol::RxTask(void)
             {
                 g_Reflector.ReleasePeers();
 
+                g_Reflector.GetClients()->CancelEndpointEcho(Ip, PROTOCOL_DPLUS);
+                g_Reflector.ReleaseClients();
                 // This is a connect request from a client
                 std::cout << "DPlus connect request packet from " << Ip << std::endl;
 
@@ -321,6 +326,7 @@ void CDplusProtocol::RxTask(void)
             bool alreadyConnected = false;
             {
                 CClients *clients = g_Reflector.GetClients();
+                clients->CancelEndpointEcho(Ip, PROTOCOL_DPLUS);
                 CClient *existing = clients->FindClient(Ip, PROTOCOL_DPLUS);
                 if ( existing != NULL )
                 {
@@ -522,11 +528,7 @@ void CDplusProtocol::RxTask(void)
 
 void CDplusProtocol::TxTask(void)
 {
-    // wait for queue notification or 20ms timeout
-    {
-        std::unique_lock<std::mutex> lk(m_QueueCondMutex);
-        m_QueueCondVar.wait_for(lk, std::chrono::milliseconds(20));
-    }
+    WaitAndPlayEcho();
 
     // handle queue from reflector
     HandleQueue();
@@ -565,6 +567,12 @@ void CDplusProtocol::TxTask(void)
 bool CDplusProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
 {
     bool newstream = false;
+
+    if (DropNativeHeader(*Header, Ip))
+    {
+        delete Header;
+        return false;
+    }
 
     // set default suffix if not already set
     if ( !Header->HasMySuffix() )
@@ -638,7 +646,7 @@ bool CDplusProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
                     newstream = true;
                     Header = NULL;
                 }
-                else if ( g_Reflector.TryLateEntry(Header, client) )
+                else if ( TryNativeLateEntry(Header, client) )
                 {
                     Header = NULL;  // ownership transferred
                 }
@@ -778,41 +786,39 @@ void CDplusProtocol::RefreshClientCache(int iModId)
     m_ClientCache[iModId].m_bInitialized = true;
 }
 
-void CDplusProtocol::SendDvHeaderCached(CDvHeaderPacket *packet, const CDplusCachedClient &client)
+bool CDplusProtocol::SendDvHeaderCached(const CDvHeaderPacket *packet,
+                                        const CDplusCachedClient &client,
+                                        const CEchoRecording *echo)
 {
-    // encode it
-    CBuffer buffer;
-    if ( EncodeDvPacket(*packet, &buffer) )
+    auto send = [&](const CDvHeaderPacket &header) {
+        CBuffer buffer;
+        if (!EncodeDvPacket(header, &buffer)) return false;
+        if (echo) return SendEcho(*echo, buffer);
+        m_Socket.SendVoice(buffer, client.m_Ip);
+        return true;
+    };
+    // XRF dongles need a patched header. Until the type is known, send both.
+    if (client.m_bIsDextraDongle || !client.m_bHasModule)
     {
-        if ( client.m_bIsDextraDongle || !client.m_bHasModule )
-        {
-            // clone the packet and patch it
-            CDvHeaderPacket packet2(*packet);
-            CCallsign rpt2 = packet2.GetRpt2Callsign();
-            rpt2.PatchCallsign(0, (const uint8 *)"XRF", 3);
-            packet2.SetRpt2Callsign(rpt2);
-
-            // encode it
-            CBuffer buffer2;
-            if ( EncodeDvPacket(packet2, &buffer2) )
-            {
-                // and send it (voice packet - use DSCP marking)
-                m_Socket.SendVoice(buffer2, client.m_Ip);
-            }
-
-            // client type known ?
-            if ( !client.m_bHasModule )
-            {
-                // no, send also the genuine packet (voice packet - use DSCP marking)
-                m_Socket.SendVoice(buffer, client.m_Ip);
-            }
-        }
-        else
-        {
-            // otherwise, send the original packet (voice packet - use DSCP marking)
-            m_Socket.SendVoice(buffer, client.m_Ip);
-        }
+        CDvHeaderPacket patched(*packet);
+        CCallsign rpt2 = patched.GetRpt2Callsign();
+        rpt2.PatchCallsign(0, (const uint8 *)"XRF", 3);
+        patched.SetRpt2Callsign(rpt2);
+        if (!send(patched)) return false;
+        if (client.m_bHasModule) return true;
     }
+    return send(*packet);
+}
+
+bool CDplusProtocol::PlayEchoFrame(const CEchoRecording &echo, bool dongle, bool known)
+{
+    CDplusCachedClient client{echo.ip, dongle, known};
+    if (!echo.index && !SendDvHeaderCached(&echo.header, client, &echo)) return false;
+    CBuffer buffer;
+    const auto &frame = *echo.frames[echo.index];
+    if (!EncodeDvPacket(frame, &buffer) || !SendEcho(echo, buffer)) return false;
+    return frame.IsLastPacket() || (echo.index + 1) % 21 != 0 ||
+        SendDvHeaderCached(&echo.header, client, &echo);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
