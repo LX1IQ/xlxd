@@ -30,6 +30,8 @@
 #define creflector_h
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include "cusers.h"
 #include "cclients.h"
@@ -144,7 +146,7 @@ protected:
     void          PromotePendingEntry(int moduleIndex);
     
     // xml helpers
-    void WriteXmlFile(std::ofstream &);
+    void WriteXmlFile(std::ofstream &, std::uint64_t *sampled = nullptr);
     
     // json helpers
     void SendJsonReflectorObject(CUdpSocket &, CIp &);
@@ -164,6 +166,17 @@ protected:
     CIp             m_Ip;
     uint8           m_Mac[6];
     
+private:
+    // Outlive protocol and stream members. This mutex is always acquired last.
+    std::mutex m_XmlMutex;
+    std::condition_variable m_XmlWake;
+    std::uint64_t m_XmlGeneration = 0;
+    bool m_XmlWaitingForChange = false;
+    bool MarkEchoChange();
+    bool ReleaseEchoReservation(CPacketStream *);
+    void RequestStop();
+
+protected:
     // objects
     CUsers          m_Users;            // sorted list of lastheard stations
     CClients        m_Clients;          // list of linked repeaters/nodes/peers's modules

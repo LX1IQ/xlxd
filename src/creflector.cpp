@@ -30,6 +30,7 @@
 #include "cconfig.h"
 #include <string.h>
 #include <chrono>
+#include <algorithm>
 #include <memory>
 #include <random>
 #include <cerrno>
@@ -97,7 +98,7 @@ CReflector::CReflector(const CCallsign &callsign)
 
 CReflector::~CReflector()
 {
-    m_bStopThreads = true;
+    RequestStop();
     if ( m_XmlReportThread != NULL )
     {
         m_XmlReportThread->join();
@@ -183,10 +184,20 @@ bool CReflector::Start(void)
     return ok;
 }
 
+void CReflector::RequestStop()
+{
+    // Serialize the stop predicate with entry into the XML wait.
+    {
+        std::lock_guard<std::mutex> lock(m_XmlMutex);
+        m_bStopThreads = true;
+    }
+    m_XmlWake.notify_one();
+}
+
 void CReflector::Stop(void)
 {
     // stop & delete all threads
-    m_bStopThreads = true;
+    RequestStop();
 
     // stop & delete report threads
     if ( m_XmlReportThread != NULL )
@@ -302,6 +313,7 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
     uint32 transcodeSourceCodecs = 0U;
     uint32 neededCodecs = 0U;
     bool opened = false;
+    bool wakeXml = false;
     stream->Lock();
     if ( stream->Open(*DvHeader, client) )
     {
@@ -322,6 +334,7 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
         {
             m_Echo.reset(new CEchoRecording(*client, *DvHeader));
             stream->BeginEcho(g_Config.GetEchoMaxSeconds(), m_Echo->link);
+            wakeXml = MarkEchoChange();
             stream->AttachCodecStream(NULL, false);
         }
         inputCodec = stream->GetInputCodec();
@@ -352,6 +365,7 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
         OnStreamOpen(stream->GetUserCallsign());
     }
     stream->Unlock();
+    if (wakeXml) m_XmlWake.notify_one();
 
     if ( !opened )
     {
@@ -862,6 +876,22 @@ void CReflector::PruneEchoGuards()
         m_EchoGuards.pop_front();
 }
 
+// Called with the Echo stream locked. Signal only after releasing the stream.
+bool CReflector::MarkEchoChange()
+{
+    std::lock_guard<std::mutex> lock(m_XmlMutex);
+    if (IsStopping()) return false;
+    ++m_XmlGeneration;
+    return m_XmlWaitingForChange;
+}
+
+bool CReflector::ReleaseEchoReservation(CPacketStream *stream)
+{
+    const bool reserved = stream->IsEchoReserved();
+    stream->ReleaseEcho();
+    return reserved && !stream->IsOpen() && MarkEchoChange();
+}
+
 void CReflector::FinishEcho()
 {
     {
@@ -871,8 +901,9 @@ void CReflector::FinishEcho()
     }
     CPacketStream *stream = GetStream(g_Config.GetEchoModule());
     stream->Lock();
-    stream->ReleaseEcho();
+    const bool wakeXml = ReleaseEchoReservation(stream);
     stream->Unlock();
+    if (wakeXml) m_XmlWake.notify_one();
 }
 
 // All protocol and router threads have joined. RX may have queued a final
@@ -924,6 +955,7 @@ void CReflector::RouteEcho(CPacketStream *stream)
             stream->Unlock();
             continue;
         }
+        bool wakeXml = false;
         if (m_Echo && stream->EchoClosed())
         {
             if (m_Echo->link->valid && m_Echo->frames.size() > 1 &&
@@ -932,10 +964,11 @@ void CReflector::RouteEcho(CPacketStream *stream)
             else
             {
                 m_Echo.reset();
-                stream->ReleaseEcho();
+                wakeXml = ReleaseEchoReservation(stream);
             }
         }
         stream->Unlock();
+        if (wakeXml) m_XmlWake.notify_one();
 
         if (ready)
         {
@@ -1403,18 +1436,51 @@ private:
 
 void CReflector::XmlReportThread(CReflector *This)
 {
+    using Clock = std::chrono::steady_clock;
+    const std::chrono::seconds period(XML_UPDATE_PERIOD), gap(1);
     const std::string path = g_Config.GetPath("XML_PATH");
+    const bool events = g_Config.IsEchoEnabled() && This->GetStream(g_Config.GetEchoModule());
+    std::uint64_t acknowledged = 0;
+    bool healthy = true;
+    auto deadline = Clock::now();
+    auto earliest = deadline;
 #ifndef DEBUG_NO_ERROR_ON_XML_OPEN_FAIL
     bool failed = false, cleanupFailed = false;
 #endif
     while (!This->IsStopping())
     {
+        Clock::time_point start;
+        {
+            std::unique_lock<std::mutex> lock(This->m_XmlMutex);
+            for (;;)
+            {
+                if (This->IsStopping()) return;
+                start = Clock::now();
+                const bool pending = events && healthy && This->m_XmlGeneration != acknowledged;
+                auto wake = std::max(deadline, earliest);
+                // Fold changes near a regular tick into that report.
+                if (pending && std::max(start, earliest) + gap <= deadline)
+                    wake = earliest;
+                if (start >= wake) break;
+
+                // Edges still advance the generation during cooldown, failure
+                // and I/O, but only signal a wait they can shorten.
+                This->m_XmlWaitingForChange = events && healthy && !pending;
+                This->m_XmlWake.wait_until(lock, wake, [&] {
+                    return This->IsStopping() || (This->m_XmlWaitingForChange &&
+                           This->m_XmlGeneration != acknowledged);
+                });
+                This->m_XmlWaitingForChange = false;
+            }
+        }
+        if (This->IsStopping()) return;
+        std::uint64_t sampled = acknowledged;
         {
             XmlPublication report(path);
             bool committed = false;
             if (report.Open())
             {
-                This->WriteXmlFile(report.output);
+                This->WriteXmlFile(report.output, &sampled);
                 if (report.Finish() && !This->IsStopping()) committed = report.Commit();
             }
             report.Cleanup();
@@ -1425,12 +1491,16 @@ void CReflector::XmlReportThread(CReflector *This)
                 LogXmlTransition(path, report.failure, report.cleanup);
             failed = problem;
             cleanupFailed = report.cleanup.operation != nullptr;
-#else
-            (void)committed;
 #endif
+            // Leave changes after the snapshot pending, even during rename.
+            healthy = committed && !report.cleanup.operation;
+            if (healthy) acknowledged = sampled;
         }
-        if (!This->IsStopping())
-            CTimePoint::TaskSleepFor(XML_UPDATE_PERIOD * 1000);
+        earliest = start + gap;
+        // Keep the original grid and cover all ticks elapsed during this attempt.
+        const auto finish = Clock::now();
+        if (finish >= deadline)
+            deadline += period * ((finish - deadline) / period + 1);
     }
 }
 
@@ -1801,7 +1871,7 @@ char CReflector::GetStreamModule(CPacketStream *stream)
 ////////////////////////////////////////////////////////////////////////////////////////
 // xml helpers
 
-void CReflector::WriteXmlFile(std::ofstream &xmlFile)
+void CReflector::WriteXmlFile(std::ofstream &xmlFile, std::uint64_t *sampled)
 {
     // write header
     xmlFile << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" << std::endl;
@@ -1811,8 +1881,13 @@ void CReflector::WriteXmlFile(std::ofstream &xmlFile)
     ::sprintf(sz, "%d.%d.%d", VERSION_MAJOR, VERSION_MINOR, VERSION_REVISION);
     xmlFile << "<Version>" << sz << "</Version>" << std::endl;
     
+    // Conversion writes a scratch buffer. Keep it private to the reporter
+    // while protocol threads copy the shared callsign for heard users.
+    CCallsign callsign(m_Callsign);
+    const char *name = callsign;
+
     // linked peers
-    xmlFile << "<" << m_Callsign << "linked peers>" << std::endl;
+    xmlFile << "<" << name << "linked peers>" << std::endl;
     // lock
     CPeers *peers = GetPeers();
     // iterate on peers
@@ -1822,10 +1897,10 @@ void CReflector::WriteXmlFile(std::ofstream &xmlFile)
     }
     // unlock
     ReleasePeers();
-    xmlFile << "</" << m_Callsign << "linked peers>" << std::endl;
+    xmlFile << "</" << name << "linked peers>" << std::endl;
     
     // linked nodes
-    xmlFile << "<" << m_Callsign << "linked nodes>" << std::endl;
+    xmlFile << "<" << name << "linked nodes>" << std::endl;
     // lock
     CClients *clients = GetClients();
     // iterate on clients
@@ -1838,10 +1913,10 @@ void CReflector::WriteXmlFile(std::ofstream &xmlFile)
     }
     // unlock
     ReleaseClients();
-    xmlFile << "</" << m_Callsign << "linked nodes>" << std::endl;
+    xmlFile << "</" << name << "linked nodes>" << std::endl;
     
     // last heard users
-    xmlFile << "<" << m_Callsign << "heard users>" << std::endl;
+    xmlFile << "<" << name << "heard users>" << std::endl;
     // lock
     CUsers *users = GetUsers();
     // iterate on users
@@ -1851,7 +1926,7 @@ void CReflector::WriteXmlFile(std::ofstream &xmlFile)
     }
     // unlock
     ReleaseUsers();
-    xmlFile << "</" << m_Callsign << "heard users>" << std::endl;
+    xmlFile << "</" << name << "heard users>" << std::endl;
 
     if (!g_Config.IsEchoEnabled()) return;
     const char module = g_Config.GetEchoModule();
@@ -1862,6 +1937,11 @@ void CReflector::WriteXmlFile(std::ofstream &xmlFile)
     stream->Lock();
     const bool available = !stream->IsEchoReserved() && !stream->IsOpen();
     const int protocol = stream->GetEchoProtocol();
+    if (sampled)
+    {
+        std::lock_guard<std::mutex> lock(m_XmlMutex);
+        *sampled = m_XmlGeneration;
+    }
     stream->Unlock();
 
     if (IsStopping()) return;
