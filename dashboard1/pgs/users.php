@@ -72,7 +72,7 @@ if ($PageOptions['UserPage']['ShowFilter']) {
             <td align="left">
                <form name="frmFilterCallSign" method="post" action="./index.php">
                   <input type="hidden" name="do" value="SetFilter" />
-                  <input type="text" class="FilterField" value="'.sanitize_attribute($_SESSION['FilterCallSign']).'" name="txtSetCallsignFilter" placeholder="Callsign" onfocus="SuspendPageRefresh();" onblur="setTimeout(ReloadPage, '.$PageOptions['PageRefreshDelay'].');" />
+                  <input type="text" class="FilterField" value="'.sanitize_attribute($_SESSION['FilterCallSign']).'" name="txtSetCallsignFilter" placeholder="Callsign" />
                   <input type="submit" value="Apply" class="FilterSubmit" />
                </form>
             </td>';
@@ -84,7 +84,7 @@ if ($PageOptions['UserPage']['ShowFilter']) {
             <td align="right" style="padding-right:3px;">
                <form name="frmFilterModule" method="post" action="./index.php">
                   <input type="hidden" name="do" value="SetFilter" />
-                  <input type="text" class="FilterField" value="'.sanitize_attribute($_SESSION['FilterModule']).'" name="txtSetModuleFilter" placeholder="Module" onfocus="SuspendPageRefresh();" onblur="setTimeout(ReloadPage, '.$PageOptions['PageRefreshDelay'].');" />
+                  <input type="text" class="FilterField" value="'.sanitize_attribute($_SESSION['FilterModule']).'" name="txtSetModuleFilter" placeholder="Module" />
                   <input type="submit" value="Apply" class="FilterSubmit" />
                </form>
             </td>
@@ -187,18 +187,14 @@ echo '
  <tr>';
 for ($i=0;$i<count($Modules);$i++) {
    
-   if (isset($PageOptions['ModuleNames'][$Modules[$i]])) {
-      echo '
-      <th>'.sanitize_output($PageOptions['ModuleNames'][$Modules[$i]]);
-      if (trim($PageOptions['ModuleNames'][$Modules[$i]]) != "") {
-         echo '<br />';
-      }
-      echo sanitize_output($Modules[$i]).$Reflector->GetEchoIndicator($Modules[$i]).'</th>';
+   $module = $Modules[$i];
+   echo '<th>';
+   if (isset($PageOptions['ModuleNames'][$module])) {
+      $name = $PageOptions['ModuleNames'][$module];
+      echo sanitize_output($name);
+      if (trim($name) != '') echo '<br />';
    }
-   else {
-      echo '
-      <th>'.sanitize_output($Modules[$i]).$Reflector->GetEchoIndicator($Modules[$i]).'</th>';
-   }
+   echo sanitize_output($module).$Reflector->GetEchoIndicator($module).'</th>';
 }
 
 echo '

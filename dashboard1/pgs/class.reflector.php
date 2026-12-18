@@ -19,6 +19,7 @@ class xReflector {
    private $ProcessIDFile           = null;
    private $EchoModule = null;
    private $EchoLabel = null;
+   private $EchoStatus = null;
    private $XMLContent              = null;
    private $XMLFile                 = null;
    private $ServiceName             = null;
@@ -117,27 +118,77 @@ class xReflector {
             $this->AddPeer($Peer, false);
         }
         
-        $this->ReadEcho($LinkedUsersName);
+        $this->ReadEcho($LinkedUsersName, $info['mtime']);
         $this->Version = strip_tags($XML->GetElement($this->XMLContent, "Version"));
     }
    }
    
-   private function ReadEcho($usersTag) {
-      // Only accept one complete trailer after the legacy heard-users section.
+   // The normal reader validates the section boundary and uniqueness in the
+   // entire document. A tail read alone cannot establish either globally.
+   private function ReadEcho($usersTag, $mtime) {
       $end = '</'.$usersTag.'>';
       $pos = strpos($this->XMLContent, $end);
       if ($pos === false || substr_count($this->XMLContent, '<Echo>') !== 1) return;
-      $trailer = substr($this->XMLContent, $pos + strlen($end));
+      $state = self::ParseEchoTrailer(substr($this->XMLContent, $pos + strlen($end)));
+      if (!$state) return;
+
+      $this->EchoModule = $state['module'];
+      $this->EchoStatus = self::FreshReport($mtime) ? $state['status'] : 'UNKNOWN';
+      $this->EchoLabel = 'PARROT '.$this->EchoStatus;
+      if ($this->EchoStatus === 'BUSY' && isset($state['protocol'])) {
+         $this->EchoLabel .= ' ('.$state['protocol'].')';
+      }
+   }
+
+   private static function ParseEchoTrailer($trailer) {
       if (!preg_match('~\A\s*<Echo>\s*<Module>([A-Z])</Module>\s*'.
                       '<Status>(AVAILABLE|BUSY)</Status>\s*'.
-                      '(?:<Protocol>([^<>]{1,16})</Protocol>\s*)?</Echo>\s*\z~', $trailer, $match)) return;
-      if ($match[2] === 'AVAILABLE' && isset($match[3])) return;
+                      '(?:<Protocol>([^<>]{1,16})</Protocol>\s*)?</Echo>\s*\z~', $trailer, $match)) return null;
+      if ($match[2] === 'AVAILABLE' && isset($match[3])) return null;
 
-      $this->EchoModule = $match[1];
-      $this->EchoLabel = 'ECHO '.$match[2];
+      $state = array('module' => $match[1], 'status' => $match[2]);
       if (isset($match[3]) && in_array($match[3], array('DCS', 'DExtra', 'DPlus'), true)) {
-         $this->EchoLabel .= ' ('.$match[3].')';
+         $state['protocol'] = $match[3];
       }
+      return $state;
+   }
+
+   private static function FreshReport($mtime) {
+      // Three regular 10 s publication periods, independent of reservation events.
+      $age = time() - $mtime;
+      return $age >= 0 && $age <= 30;
+   }
+
+   public static function ReadEchoStatus($path) {
+      if (!is_string($path) || $path === '') return array('status' => 'UNAVAILABLE');
+      $path = '/var/log/' . basename($path);
+      if (!@is_file($path) || !@is_readable($path)) return array('status' => 'UNAVAILABLE');
+      $handle = @fopen($path, 'rb');
+      if (!$handle) return array('status' => 'UNAVAILABLE');
+      try {
+         $info = @fstat($handle);
+         if (!$info || ($info['mode'] & 0170000) !== 0100000 || $info['size'] <= 0) {
+            return array('status' => 'UNAVAILABLE');
+         }
+         if (!self::FreshReport($info['mtime'])) return array('status' => 'STALE');
+         $length = min(512, $info['size']);
+         if (@fseek($handle, $info['size'] - $length) !== 0) return array('status' => 'UNAVAILABLE');
+         $tail = @stream_get_contents($handle, $length);
+         if ($tail === false || strlen($tail) !== $length) return array('status' => 'UNAVAILABLE');
+      } finally {
+         fclose($handle);
+      }
+
+      // Only the final window is visible. Reject ambiguous or incomplete endings.
+      if (preg_match_all('~</XLX[A-Za-z0-9]{3}  heard users>~', $tail, $ends, PREG_OFFSET_CAPTURE) !== 1) {
+         return array('status' => 'MALFORMED');
+      }
+      $end = $ends[0][0];
+      $trailer = substr($tail, $end[1] + strlen($end[0]));
+      if (preg_match('~\A\s*\z~', $trailer) && strpos($tail, '<Echo>') === false) return array('status' => 'DISABLED');
+      $state = self::ParseEchoTrailer($trailer);
+      if (!$state || substr_count($tail, '<Echo>') !== 1) return array('status' => 'MALFORMED');
+      return $state;
    }
 
    public function GetEchoModule() {
@@ -146,8 +197,8 @@ class xReflector {
 
    public function GetEchoIndicator($module) {
       if ($this->EchoModule === null || $module !== $this->EchoModule) return '';
-      $color = $this->EchoLabel === 'ECHO AVAILABLE' ? 'green' : 'red';
-      return '<br /><strong style="color:'.$color.'">'.$this->EchoLabel.'</strong>';
+      $color = $this->EchoStatus === 'AVAILABLE' ? 'green' : ($this->EchoStatus === 'BUSY' ? 'red' : 'gray');
+      return '<br /><strong id="parrot-status" data-module="'.$module.'" style="color:'.$color.'">'.$this->EchoLabel.'</strong>';
    }
 
    public function GetVersion() {

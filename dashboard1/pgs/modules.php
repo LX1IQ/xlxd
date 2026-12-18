@@ -33,6 +33,7 @@ for ($i = 1; $i <= 26; $i++) {
    $module = chr(ord('A')+($i-1));
    if ($i > $NumberOfModules && $module !== $EchoModule) continue;
 
+   $isParrot = ($module === $EchoModule);
    if ($odd == "#FFFFFF") { $odd = "#F1FAFA"; } else { $odd = "#FFFFFF"; }
 
    echo '
@@ -46,9 +47,9 @@ for ($i = 1; $i <= 26; $i++) {
    <td align="center">'. sanitize_output(is_numeric($ReflectorNumber) ? 'B' . sprintf('%01d',$ReflectorNumber) . (($i<=4)?$module:sprintf('%02d',$i)) : '-') .'</td>
    <td align="center">'. sanitize_output('DCS' . $ReflectorNumber . $module . 'L') .'</td>
    <td align="center">'. sanitize_output(is_numeric($ReflectorNumber) ? 'D' . sprintf('%01d',$ReflectorNumber) . (($i<=4)?$module:sprintf('%02d',$i)) : '-') .'</td>
-   <td align="center">'. sanitize_output(4000+$i) .'</td>
-   <td align="center">'. sanitize_output(9+$i) .'</td>
-   <td align="center">'. sanitize_output('M17-' . $ReflectorNumber . ' ' . $module) .'</td>
+   <td align="center">'. sanitize_output($isParrot ? '—' : 4000+$i) .'</td>
+   <td align="center">'. sanitize_output($isParrot ? '—' : 9+$i) .'</td>
+   <td align="center">'. sanitize_output($isParrot ? '—' : 'M17-' . $ReflectorNumber . ' ' . $module) .'</td>
  </tr>';
 }
 

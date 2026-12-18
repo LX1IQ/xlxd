@@ -1,4 +1,7 @@
 <?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+
 /*
 Possible values for IPModus
 
@@ -21,6 +24,9 @@ $PageOptions['DashboardVersion']                     = '2.4.7';		// Dashboard Ve
 
 $PageOptions['PageRefreshActive']                    = true;		// Activate automatic refresh
 $PageOptions['PageRefreshDelay']                     = '10000';		// Page refresh time in miliseconds
+// The status request loads this file and the parent override before sessions or
+// dashboard helpers. Keep the report path and refresh settings independent of both.
+$PageOptions['ParrotRefreshDelay']                   = '0'; // 0 disables independent polling. Recommended minimum 2000 ms.
 
 $PageOptions['NumberOfModules']                      = 26;		// Number of Modules enabled on reflector
 

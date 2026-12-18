@@ -78,7 +78,7 @@ if ($PageOptions['UserPage']['ShowFilter']) {
                <form name="frmFilterCallSign" method="post" action="./index.php">
                   <input type="hidden" name="do" value="SetFilter" />
                   <input type="hidden" name="csrf_token" value="' . GenerateCSRFToken() . '" />
-                  <input type="text" class="FilterField" value="'.SafeOutputAttr($_SESSION['FilterCallSign']).'" name="txtSetCallsignFilter" placeholder="Callsign" onfocus="SuspendPageRefresh();" onblur="setTimeout(ReloadPage, '.$PageOptions['PageRefreshDelay'].');" />
+                  <input type="text" class="FilterField" value="'.SafeOutputAttr($_SESSION['FilterCallSign']).'" name="txtSetCallsignFilter" placeholder="Callsign" />
                   <input type="submit" value="Apply" class="FilterSubmit" />
                </form>
             </td>';
@@ -91,7 +91,7 @@ if ($PageOptions['UserPage']['ShowFilter']) {
                <form name="frmFilterModule" method="post" action="./index.php">
                   <input type="hidden" name="do" value="SetFilter" />
                   <input type="hidden" name="csrf_token" value="' . GenerateCSRFToken() . '" />
-                  <input type="text" class="FilterField" value="'.SafeOutputAttr($_SESSION['FilterModule']).'" name="txtSetModuleFilter" placeholder="Module" onfocus="SuspendPageRefresh();" onblur="setTimeout(ReloadPage, '.$PageOptions['PageRefreshDelay'].');" />
+                  <input type="text" class="FilterField" value="'.SafeOutputAttr($_SESSION['FilterModule']).'" name="txtSetModuleFilter" placeholder="Module" />
                   <input type="submit" value="Apply" class="FilterSubmit" />
                </form>
             </td>
@@ -186,18 +186,14 @@ sort($Modules, SORT_STRING);
 echo '<tr>';
 for ($i=0;$i<count($Modules);$i++) {
    
-   if (isset($PageOptions['ModuleNames'][$Modules[$i]])) {
-      echo '<th>'.$PageOptions['ModuleNames'][$Modules[$i]];
-       if (trim($PageOptions['ModuleNames'][$Modules[$i]]) != "") {
-           echo '<br />';
-       }
-      echo $Modules[$i].$Reflector->GetEchoIndicator($Modules[$i]).'</th>';
+   $module = $Modules[$i];
+   echo '<th>';
+   if (isset($PageOptions['ModuleNames'][$module])) {
+      $name = $PageOptions['ModuleNames'][$module];
+      echo $name;
+      if (trim($name) != '') echo '<br />';
    }
-   else {
-   echo '
-  
-      <th>'.$Modules[$i].$Reflector->GetEchoIndicator($Modules[$i]).'</th>';
-   }
+   echo $module.$Reflector->GetEchoIndicator($module).'</th>';
 }
 
 echo '</tr><tr>';

@@ -1,4 +1,48 @@
 <?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+
+function ParrotRefreshDelay($options) {
+    $delay = isset($options['ParrotRefreshDelay']) ? $options['ParrotRefreshDelay'] : 0;
+    if ((!is_string($delay) && !is_int($delay)) || !preg_match('/^[0-9]+$/D', (string)$delay)) return 0;
+    if ((int)$delay === 0 || (int)$delay > 2147483647) return 0;
+    $delay = max(2000, (int)$delay);
+    if (!empty($options['PageRefreshActive']) && $delay >= (int)$options['PageRefreshDelay']) return 0;
+    return $delay;
+}
+
+// Keep the status request independent of sessions, CallingHome and page rendering.
+if (isset($_GET['parrot'])) {
+    header('Content-Type: application/json');
+    header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
+    if ($_SERVER['REQUEST_METHOD'] !== 'GET' || $_GET['parrot'] !== '1') {
+        http_response_code(400);
+        exit;
+    }
+    ini_set('display_errors', '0');
+    ob_start();
+    try {
+        require_once './pgs/config.inc.php';
+        if (!ParrotRefreshDelay($PageOptions)) {
+            ob_end_clean();
+            http_response_code(204);
+            exit;
+        }
+        require_once './pgs/class.reflector.php';
+        $state = xReflector::ReadEchoStatus($Service['XMLFile']);
+    } catch (Throwable $error) {
+        $state = array('status' => 'UNAVAILABLE');
+    }
+    ob_end_clean();
+    if (!in_array($state['status'], array('AVAILABLE', 'BUSY', 'DISABLED'), true)) {
+        http_response_code(503);
+        $state = array('status' => 'UNKNOWN');
+    }
+    echo json_encode($state);
+    exit;
+}
+
 // Check if we are serving HTTPS
 function isHttps() {
     // Check standard HTTPS indicators
@@ -193,7 +237,12 @@ else {
    <link rel="stylesheet" type="text/css" href="./css/layout.css">
    <link rel="icon" href="./favicon.ico" type="image/vnd.microsoft.icon"><?php
 
-   if ($PageOptions['PageRefreshActive']) {
+   $parrotDelay = ParrotRefreshDelay($PageOptions);
+   $pageDelay = $PageOptions['PageRefreshActive'] && !in_array($_GET['show'], array('liveircddb', 'reflectors', 'interlinks'), true)
+      ? (int)$PageOptions['PageRefreshDelay'] : 0;
+   // The existing AJAX refresh replaces only the body. Keep one controller
+   // in the original head and send the current polling policy in each body.
+   if (empty($_SERVER['HTTP_X_REQUESTED_WITH']) || $_SERVER['HTTP_X_REQUESTED_WITH'] !== 'XMLHttpRequest') {
       // Build refresh URL preserving show and page parameters
       $refreshParams = array();
       if (!empty($_GET['show'])) {
@@ -204,43 +253,247 @@ else {
       }
       $refreshUrl = './index.php' . (!empty($refreshParams) ? '?' . implode('&', $refreshParams) : '');
 
-      echo '
-   <script src="./js/jquery-1.12.4.min.js"></script>
-   <script>
-      var PageRefresh;
-
-      function ReloadPage() {
-         $.get("'.addslashes($refreshUrl).'", function(data) {
-            var BodyStart = data.indexOf("<bo"+"dy");
-            var BodyEnd = data.indexOf("</bo"+"dy>");
-            if ((BodyStart >= 0) && (BodyEnd > BodyStart)) {
-               BodyStart = data.indexOf(">", BodyStart)+1;
-               $("body").html(data.substring(BodyStart, BodyEnd));
-            }
-         })
-            .always(function() {
-               PageRefresh = setTimeout(ReloadPage, '.$PageOptions['PageRefreshDelay'].');
-            });
-      }';
-
-     if (!isset($_GET['show']) || (($_GET['show'] != 'liveircddb') && ($_GET['show'] != 'reflectors') && ($_GET['show'] != 'interlinks'))) {
-         echo '
-      PageRefresh = setTimeout(ReloadPage, '.$PageOptions['PageRefreshDelay'].');';
-     }
-     echo '
-
-      function SuspendPageRefresh() {
-         clearTimeout(PageRefresh);
-      }
-   </script>';
-   }
-   
-   if (!isset($_GET['show'])) $_GET['show'] = "";
+      $statusView = in_array($_GET['show'], array('', 'users', 'modules'), true);
 ?>
+<?php if ($pageDelay) { ?>
+   <script src="./js/jquery-1.12.4.min.js"></script>
+<?php } ?>
+<script>
+(function () {
+    var pageDelay = <?php echo $pageDelay; ?>;
+    var pageTimer, loading = null, away = false, editing = false;
+<?php if ($statusView) { ?>
+    // Keep an expiry independent of network completion, including during navigation.
+    var indicator, expiry, expires = 0;
+    function unknown() {
+        clearTimeout(expiry);
+        expires = 0;
+        if (indicator) {
+            indicator.textContent = "PARROT UNKNOWN";
+            indicator.style.color = "gray";
+        }
+    }
+
+    function armExpiry() {
+        clearTimeout(expiry);
+        if (!expires) return;
+        var left = expires - Date.now();
+        if (left <= 0) unknown();
+        else expiry = setTimeout(unknown, left);
+    }
+
+    function snapshot() {
+        expires = Date.now() + 30000;
+        armExpiry();
+    }
+
+<?php } else { ?>
+    function unknown() {}
+    function armExpiry() {}
+<?php } ?>
+<?php if ($statusView && ($pageDelay || $parrotDelay)) { ?>
+    var timer, request, delay = 0, module, next = 0, retry = 0;
+    function resetRetry() { retry = 0; }
+    function cancelPoll() {
+        clearTimeout(timer);
+        var old = request;
+        request = null;
+        if (old) old.abort();
+    }
+
+    function schedulePoll() {
+        clearTimeout(timer);
+        if (delay && indicator && !request && !loading && !away && !document.hidden) {
+            timer = setTimeout(poll, Math.max(0, next - Date.now()));
+        }
+    }
+
+    function poll() {
+        if (!delay || !indicator || request || loading || away || document.hidden) return;
+        if (Date.now() < next) return schedulePoll();
+        // An aborted request still consumes its interval.
+        next = Date.now() + delay;
+        var xhr = request = new XMLHttpRequest();
+        xhr.onloadend = function () {
+            if (request !== xhr) return;
+            request = null;
+            var state;
+            try {
+                if (xhr.status === 200) state = JSON.parse(xhr.responseText);
+            } catch (ignore) {}
+            if (xhr.status === 204 || (state && state.status === "DISABLED")) {
+                // A policy change alone does not disable the service.
+                if (xhr.status !== 204) {
+                    clearTimeout(expiry);
+                    expires = 0;
+                    indicator.textContent = "";
+                }
+                stopPolling();
+                return;
+            }
+            if (state && typeof state.module === "string" && /^[A-Z]$/.test(state.module) && state.module !== module) {
+                unknown();
+                stopPolling();
+                return;
+            }
+            if (state && state.module === module && (state.status === "BUSY" ||
+                    (state.status === "AVAILABLE" && !("protocol" in state)))) {
+                var busy = state.status === "BUSY";
+                var protocol = ["DCS", "DExtra", "DPlus"].indexOf(state.protocol) >= 0;
+                indicator.textContent = "PARROT " + state.status + (busy && protocol ? " (" + state.protocol + ")" : "");
+                indicator.style.color = busy ? "red" : "green";
+                snapshot();
+                resetRetry();
+                next = Date.now() + delay;
+            } else {
+                unknown();
+                next = Date.now() + (retry || delay);
+                retry = Math.max(delay, Math.min(30000, 2 * (retry || delay)));
+
+            }
+            schedulePoll();
+        };
+        xhr.open("GET", "./index.php?parrot=1", true);
+        xhr.timeout = 5000;
+        xhr.send();
+    }
+
+    function stopPolling() {
+        resetRetry();
+        delay = 0;
+    }
+
+    function bindStatus() {
+        cancelPoll();
+        clearTimeout(expiry);
+        expires = 0;
+        indicator = document.getElementById("parrot-status");
+        var letter = indicator && indicator.getAttribute("data-module");
+        var policy = indicator ? Number(document.getElementById("top").getAttribute("data-parrot-delay")) : 0;
+        if (letter !== module || policy !== delay) {
+            resetRetry();
+            module = letter;
+            delay = policy;
+
+        }
+        if (!indicator) return;
+        snapshot();
+        // A successful HTML response says nothing about endpoint recovery.
+        next = Math.max(retry ? next : 0, Date.now() + delay);
+        schedulePoll();
+    }
+
+    document.addEventListener("visibilitychange", function () {
+        if (document.hidden) cancelPoll();
+        else {
+            armExpiry();
+            schedulePoll();
+        }
+    });
+<?php } else { ?>
+    function cancelPoll() {}
+    function schedulePoll() {}
+    function bindStatus() {
+<?php if ($statusView) { ?>
+        clearTimeout(expiry);
+        indicator = document.getElementById("parrot-status");
+        if (indicator) snapshot();
+<?php } ?>
+    }
+<?php } ?>
+    function schedulePage() {
+        clearTimeout(pageTimer);
+        if (pageDelay && !editing && !loading && !away) {
+            pageTimer = setTimeout(reload, pageDelay);
+        }
+    }
+
+    function cancelPage() {
+        clearTimeout(pageTimer);
+        var old = loading;
+        loading = null;
+        if (old) old.abort();
+    }
+
+    function bindFilters() {
+        // Replace the legacy inline blur timers on repeaters and journal pages too.
+        var fields = document.querySelectorAll("input.FilterField, input[name=txtPeerCallsignFilter]");
+        editing = false;
+        for (var i = 0; i < fields.length; i++) {
+            fields[i].onfocus = pageDelay ? focusFilter : null;
+            fields[i].onblur = pageDelay ? blurFilter : null;
+            if (fields[i] === document.activeElement) editing = true;
+        }
+    }
+
+    function focusFilter() {
+        editing = true;
+        cancelPage();
+        schedulePoll();
+    }
+
+    function blurFilter() {
+        editing = false;
+        schedulePage();
+    }
+
+    function reload() {
+        if (loading || away || editing || !pageDelay) return;
+        cancelPoll();
+        var current = loading = $.ajax({
+            url: <?php echo json_encode($refreshUrl); ?>,
+            dataType: "html",
+            timeout: 15000
+        });
+        var replaced = false;
+        current.done(function (data) {
+            if (typeof data !== "string") return;
+            if (loading !== current) return;
+            var start = data.indexOf("<bo" + "dy"), end = data.indexOf("</bo" + "dy>");
+            if (start >= 0 && end > start) {
+                $("body").html(data.substring(data.indexOf(">", start) + 1, end));
+                replaced = true;
+            }
+        }).always(function () {
+            if (loading !== current) return;
+            loading = null;
+            if (replaced) bindFilters();
+            schedulePage();
+            if (replaced) bindStatus();
+            else {
+                unknown();
+                schedulePoll();
+            }
+        });
+    }
+
+    document.addEventListener("DOMContentLoaded", function () {
+        bindFilters();
+        schedulePage();
+        bindStatus();
+    });
+    window.addEventListener("pagehide", function () {
+        away = true;
+        cancelPage();
+        cancelPoll();
+    });
+    window.addEventListener("pageshow", function (event) {
+        if (!event.persisted) return;
+        cancelPage();
+        cancelPoll();
+        away = false;
+        bindFilters();
+        schedulePage();
+        armExpiry();
+        schedulePoll();
+    });
+})();
+</script>
+<?php } ?>
 </head>
 <body>
    <?php if (file_exists("./tracking.php")) { include_once("tracking.php"); }?>
-   <div id="top"><img src="./img/header.jpg" alt="XLX Multiprotocol Gateway Reflector" style="margin-top:15px;" />
+   <div id="top" data-parrot-delay="<?php echo $parrotDelay; ?>"><img src="./img/header.jpg" alt="XLX Multiprotocol Gateway Reflector" style="margin-top:15px;" />
       <br />&nbsp;&nbsp;&nbsp;<?php echo sanitize_output($Reflector->GetReflectorName()); ?>&nbsp;v<?php echo sanitize_output($Reflector->GetVersion()); ?>&nbsp;-&nbsp;Dashboard v<?php echo sanitize_output($PageOptions['DashboardVersion']); ?>&nbsp;<?php echo sanitize_output($PageOptions['CustomTXT']); ?>&nbsp;&nbsp;/&nbsp;&nbsp;Service uptime: <span id="suptime"><?php echo FormatSeconds($Reflector->GetServiceUptime()); ?></span></div>
    <div id="menubar">
       <div id="menu">
