@@ -24,6 +24,7 @@ class xReflector {
    private $XMLFile                  = null;
    private $ServiceName              = null;
    private $Version                  = null;
+   private $ReleaseVersion = null;
    private $CallingHomeCountry       = null;
    private $CallingHomeComment       = null;
    private $CallingHomeOverrideIP    = null;
@@ -42,6 +43,8 @@ class xReflector {
    }
    
    public function LoadXML() {
+      $this->Version = '';
+      $this->ReleaseVersion = null;
       $this->EchoModule = null;
       $this->EchoLabel = null;
       if ($this->XMLFile != null) {
@@ -96,7 +99,7 @@ class xReflector {
          }
          
          $this->ReadEcho($LinkedUsersName, $info['mtime']);
-         $this->Version = $XML->GetElement($this->XMLContent, "Version");   
+         $this->ReadVersion($XML);
       }
    }
    
@@ -177,8 +180,22 @@ class xReflector {
       return '<br /><strong id="parrot-status" data-module="'.$module.'" style="color:'.$color.'">'.$this->EchoLabel.'</strong>';
    }
 
+   private function ReadVersion($XML) {
+      // CallingHome uses Version directly. Both display paths need safe text.
+      $version = $XML->GetElement($this->XMLContent, 'Version');
+      if (!is_string($version) || !preg_match('~\A[0-9]{1,3}(?:\.[0-9]{1,3}){2}\z~', $version)) return;
+      $this->Version = $version;
+
+      // Accept only a matching release in the header, before the XLX sections.
+      if (preg_match('~</Version>\s*<ReleaseVersion>([A-Za-z0-9.-]{1,64})</ReleaseVersion>\s*<XLX~',
+                     $this->XMLContent, $match) &&
+          preg_match('~\A'.preg_quote($version, '~').'-(?:[A-Za-z0-9]+[.-])*[A-Za-z0-9]+\z~', $match[1])) {
+         $this->ReleaseVersion = $match[1];
+      }
+   }
+
    public function GetVersion() {
-      return $this->Version;
+      return $this->ReleaseVersion ?? $this->Version;
    }
    
    public function GetReflectorName() {

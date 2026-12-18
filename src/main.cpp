@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 31/10/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -128,7 +131,7 @@ int main(int argc, const char * argv[])
 #endif
 
     // splash
-    std::cout << "Starting xlxd " << VERSION_MAJOR << "." << VERSION_MINOR << "." << VERSION_REVISION << std::endl << std::endl;
+    std::cout << "Starting xlxd " << XLXD_RELEASE_VERSION << std::endl << std::endl;
 
     // initialize reflector
     g_Reflector.SetCallsign(g_Config.GetCallsign());

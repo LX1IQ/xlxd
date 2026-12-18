@@ -1943,10 +1943,9 @@ void CReflector::WriteXmlFile(std::ofstream &xmlFile, std::uint64_t *sampled)
     // write header
     xmlFile << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" << std::endl;
     
-    // software version
-    char sz[64];
-    ::sprintf(sz, "%d.%d.%d", VERSION_MAJOR, VERSION_MINOR, VERSION_REVISION);
-    xmlFile << "<Version>" << sz << "</Version>" << std::endl;
+    // Legacy readers and CallingHome use the numeric version.
+    xmlFile << "<Version>" XLXD_VERSION_TEXT "</Version>\n"
+               "<ReleaseVersion>" XLXD_RELEASE_VERSION "</ReleaseVersion>" << std::endl;
     
     // Conversion writes a scratch buffer. Keep it private to the reporter
     // while protocol threads copy the shared callsign for heard users.

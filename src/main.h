@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 31/10/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -45,7 +48,14 @@
 // version -----------------------------------------------------
 #define VERSION_MAJOR                   2
 #define VERSION_MINOR                   7
-#define VERSION_REVISION                2
+#define VERSION_REVISION                3
+#define VERSION_SUFFIX                  "-alpha.2"
+
+// Keep wire versions numeric and derive both text forms at compile time.
+#define XLXD_STRINGIFY_IMPL(x) #x
+#define XLXD_STRINGIFY(x) XLXD_STRINGIFY_IMPL(x)
+#define XLXD_VERSION_TEXT XLXD_STRINGIFY(VERSION_MAJOR) "." XLXD_STRINGIFY(VERSION_MINOR) "." XLXD_STRINGIFY(VERSION_REVISION)
+#define XLXD_RELEASE_VERSION XLXD_VERSION_TEXT VERSION_SUFFIX
 
 // global ------------------------------------------------------
 #define RUN_AS_DAEMON
