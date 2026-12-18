@@ -1099,6 +1099,17 @@ struct XmlTarget
     struct stat parent{}, file{};
     bool exists = false;
 
+    mode_t ReplacementMode(const std::string &name) const
+    {
+        if (!exists) return name == XML_PATH ? 0644 : 0600;
+
+        // Migrate only the standard daemon's legacy modes on the new inode.
+        // Keep the original mode intact for the pre-rename identity check.
+        const mode_t mode = file.st_mode & 07777;
+        if ((mode == 0666 || mode == 0664) && name == XML_PATH) return 0644;
+        return mode;
+    }
+
     bool Resolve(const std::string &name)
     {
         if (name.empty() || name[0] != '/' || name.back() == '/') return false;
@@ -1126,7 +1137,7 @@ struct XmlTarget
         // A rename must not bypass file write restrictions or discard ACLs,
         // labels, hard links or other nonstandard access policy.
         return ::lstat(path.c_str(), &file) == 0 && S_ISREG(file.st_mode) &&
-               file.st_nlink == 1 && !(file.st_mode & (07000 | 0111 | 0022)) &&
+               file.st_nlink == 1 && !(ReplacementMode(name) & (07000 | 0111 | 0022)) &&
                (file.st_mode & 0600) == 0600 && ::access(path.c_str(), W_OK) == 0 &&
                ::llistxattr(path.c_str(), NULL, 0) == 0;
     }
@@ -1191,8 +1202,7 @@ public:
 
         stage = "prepare or verify access metadata";
         const struct stat &owner = m_Target.exists ? m_Target.file : m_Identity;
-        const mode_t mode = m_Target.exists ? owner.st_mode & 0777 :
-                            (m_Name == XML_PATH ? 0644 : 0600);
+        const mode_t mode = m_Target.ReplacementMode(m_Name);
         if ((owner.st_uid != m_Identity.st_uid || owner.st_gid != m_Identity.st_gid) &&
             ::fchown(m_Fd, owner.st_uid, owner.st_gid)) return false;
         if (mode != 0600 && ::fchmod(m_Fd, mode)) return false;
