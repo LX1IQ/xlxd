@@ -1505,6 +1505,28 @@ void CReflector::WriteXmlFile(std::ofstream &xmlFile)
     // unlock
     ReleaseUsers();
     xmlFile << "</" << m_Callsign << "heard users>" << std::endl;
+
+    if (!g_Config.IsEchoEnabled()) return;
+    const char module = g_Config.GetEchoModule();
+    CPacketStream *stream = GetStream(module);
+    if (!stream) return;
+
+    // Mirror Open() under the stream lock, including the reservation held after RX closes.
+    stream->Lock();
+    const bool available = !stream->IsEchoReserved() && !stream->IsOpen();
+    const int protocol = stream->GetEchoProtocol();
+    stream->Unlock();
+
+    if (IsStopping()) return;
+    xmlFile << "<Echo>\n\t<Module>" << module << "</Module>\n"
+            << "\t<Status>" << (available ? "AVAILABLE" : "BUSY") << "</Status>\n";
+    switch (protocol)
+    {
+    case PROTOCOL_DCS:    xmlFile << "\t<Protocol>DCS</Protocol>\n"; break;
+    case PROTOCOL_DEXTRA: xmlFile << "\t<Protocol>DExtra</Protocol>\n"; break;
+    case PROTOCOL_DPLUS:  xmlFile << "\t<Protocol>DPlus</Protocol>\n"; break;
+    }
+    xmlFile << "</Echo>" << std::endl;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////

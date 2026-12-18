@@ -1,4 +1,6 @@
 <?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 
 class xReflector {
    
@@ -15,6 +17,8 @@ class xReflector {
    private $ReflectorName           = null;
    private $ServiceUptime           = null;
    private $ProcessIDFile           = null;
+   private $EchoModule = null;
+   private $EchoLabel = null;
    private $XMLContent              = null;
    private $XMLFile                 = null;
    private $ServiceName             = null;
@@ -37,10 +41,15 @@ class xReflector {
    }
    
    public function LoadXML() {
+      $this->EchoModule = null;
+      $this->EchoLabel = null;
     if ($this->XMLFile != null) {
         $handle = fopen($this->XMLFile, 'r');
-        $this->XMLContent = fread($handle, filesize($this->XMLFile));
+        if (!$handle) return false;
+        $size = filesize($this->XMLFile);
+        $this->XMLContent = $size ? fread($handle, $size) : '';
         fclose($handle);
+        if (!$this->XMLContent) return false;
 
         # XLX alphanumeric naming...
         $this->ServiceName = substr($this->XMLContent, strpos($this->XMLContent, "<XLX")+4, 3);
@@ -102,10 +111,39 @@ class xReflector {
             $this->AddPeer($Peer, false);
         }
         
+        $this->ReadEcho($LinkedUsersName);
         $this->Version = strip_tags($XML->GetElement($this->XMLContent, "Version"));
     }
    }
    
+   private function ReadEcho($usersTag) {
+      // Only accept one complete trailer after the legacy heard-users section.
+      $end = '</'.$usersTag.'>';
+      $pos = strpos($this->XMLContent, $end);
+      if ($pos === false || substr_count($this->XMLContent, '<Echo>') !== 1) return;
+      $trailer = substr($this->XMLContent, $pos + strlen($end));
+      if (!preg_match('~\A\s*<Echo>\s*<Module>([A-Z])</Module>\s*'.
+                      '<Status>(AVAILABLE|BUSY)</Status>\s*'.
+                      '(?:<Protocol>([^<>]{1,16})</Protocol>\s*)?</Echo>\s*\z~', $trailer, $match)) return;
+      if ($match[2] === 'AVAILABLE' && isset($match[3])) return;
+
+      $this->EchoModule = $match[1];
+      $this->EchoLabel = 'ECHO '.$match[2];
+      if (isset($match[3]) && in_array($match[3], array('DCS', 'DExtra', 'DPlus'), true)) {
+         $this->EchoLabel .= ' ('.$match[3].')';
+      }
+   }
+
+   public function GetEchoModule() {
+      return $this->EchoModule;
+   }
+
+   public function GetEchoIndicator($module) {
+      if ($this->EchoModule === null || $module !== $this->EchoModule) return '';
+      $color = $this->EchoLabel === 'ECHO AVAILABLE' ? 'green' : 'red';
+      return '<br /><strong style="color:'.$color.'">'.$this->EchoLabel.'</strong>';
+   }
+
    public function GetVersion() {
       return $this->Version;
    }

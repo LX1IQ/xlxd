@@ -111,6 +111,8 @@ public:
     }
     void ReleaseEcho() { m_EchoLink.reset(); }
     bool IsEchoReserved() const { return bool(m_EchoLink); }
+    // Caller holds the stream lock. Cancellation does not release the reservation.
+    int GetEchoProtocol() const { return m_EchoLink ? m_EchoLink->protocol : PROTOCOL_NONE; }
     bool EchoExpired() const
     {
         return m_EchoLink && (!m_EchoLink->valid ||

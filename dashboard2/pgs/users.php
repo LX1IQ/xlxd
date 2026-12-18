@@ -1,4 +1,6 @@
 <?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 
 if (!isset($_SESSION['FilterCallSign'])) {
     $_SESSION['FilterCallSign'] = null;
@@ -176,6 +178,10 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
          <?php 
 
 $Modules = $Reflector->GetModules();
+$EchoModule = $Reflector->GetEchoModule();
+if ($EchoModule !== null && !in_array($EchoModule, $Modules, true)) {
+   $Modules[] = $EchoModule;
+}
 sort($Modules, SORT_STRING);
 echo '<tr>';
 for ($i=0;$i<count($Modules);$i++) {
@@ -185,12 +191,12 @@ for ($i=0;$i<count($Modules);$i++) {
        if (trim($PageOptions['ModuleNames'][$Modules[$i]]) != "") {
            echo '<br />';
        }
-      echo $Modules[$i].'</th>';
+      echo $Modules[$i].$Reflector->GetEchoIndicator($Modules[$i]).'</th>';
    }
    else {
    echo '
   
-      <th>'.$Modules[$i].'</th>';
+      <th>'.$Modules[$i].$Reflector->GetEchoIndicator($Modules[$i]).'</th>';
    }
 }
 

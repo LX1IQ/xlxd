@@ -50,6 +50,8 @@
 // Clients -> token is the only lock order. TX never needs Clients during I/O.
 struct CEchoLink
 {
+    explicit CEchoLink(int origin) : protocol(origin) {}
+    const int protocol;
     std::mutex mutex;
     std::atomic<bool> valid{true};
 };
@@ -69,7 +71,7 @@ public:
     std::shared_ptr<CEchoLink> BeginEcho()
     {
         CancelEcho();
-        m_EchoLink = std::make_shared<CEchoLink>();
+        m_EchoLink = std::make_shared<CEchoLink>(GetProtocol());
         return m_EchoLink;
     }
     const std::shared_ptr<CEchoLink> &EchoLink() const { return m_EchoLink; }

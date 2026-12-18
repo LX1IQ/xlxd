@@ -19,22 +19,26 @@
    <th width="100">DTMF</th>
  </tr>
 <?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 
-$ReflectorNumber = substr($Reflector->GetReflectorName(), 3, 3);
+$ReflectorNumber = substr((string)$Reflector->GetReflectorName(), 3, 3);
 $NumberOfModules = isset($PageOptions['NumberOfModules']) ? min(max($PageOptions['NumberOfModules'],0),26) : 26;
 
 $odd = "";
 
-for ($i = 1; $i <= $NumberOfModules; $i++) {
+$EchoModule = $Reflector->GetEchoModule();
+for ($i = 1; $i <= 26; $i++) {
 
    $module = chr(ord('A')+($i-1));
+   if ($i > $NumberOfModules && $module !== $EchoModule) continue;
 
    if ($odd == "#FFFFFF") { $odd = "#F1FAFA"; } else { $odd = "#FFFFFF"; }
 
    echo '
  <tr height="30" bgcolor="'.$odd.'" onMouseOver="this.bgColor=\'#FFFFCA\';" onMouseOut="this.bgColor=\''.$odd.'\';">
    <td align="center">'. sanitize_output($module) .'</td>
-   <td align="center">'. sanitize_output(empty($PageOptions['ModuleNames'][$module]) ? '-' : $PageOptions['ModuleNames'][$module]) .'</td>
+   <td align="center">'. sanitize_output(empty($PageOptions['ModuleNames'][$module]) ? '-' : $PageOptions['ModuleNames'][$module]) . $Reflector->GetEchoIndicator($module) .'</td>
    <td align="center">'. count($Reflector->GetNodesInModulesByID($module)) .'</td>
    <td align="center">'. sanitize_output('REF' . $ReflectorNumber . $module . 'L') .'</td>
    <td align="center">'. sanitize_output(is_numeric($ReflectorNumber) ? '*' . sprintf('%01d',$ReflectorNumber) . (($i<=4)?$module:sprintf('%02d',$i)) : '-') .'</td>
