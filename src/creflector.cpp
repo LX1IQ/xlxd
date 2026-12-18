@@ -33,6 +33,11 @@
 #include <memory>
 #include <random>
 #include <cerrno>
+#include <cstdio>
+#include <system_error>
+#ifdef RUN_AS_DAEMON
+#include "csyslog.h"
+#endif
 #include <cstdlib>
 #include <fcntl.h>
 #include <limits.h>
@@ -1078,19 +1083,123 @@ bool SameXmlFile(const struct stat &a, const struct stat &b)
     return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
-bool XmlDirectory(const std::string &path, struct stat &info)
+// Keep only static labels and scalar evidence until a transition needs logging.
+struct XmlFailure
+{
+    const char *phase = "resolve";
+    const char *operation = nullptr;
+    const char *reason = nullptr;
+    int error = 0;
+    unsigned long value = 0;
+
+    bool Reject(const char *op, const char *why)
+    {
+        operation = op;
+        reason = why;
+        return false;
+    }
+
+    bool System(const char *op, int saved)
+    {
+        error = saved;
+        return Reject(op, "filesystem");
+    }
+
+    bool Attributes(const char *op, ssize_t count)
+    {
+        if (count < 0) return System(op, errno);
+        return count == 0 || Reject(op, "unsupported-metadata");
+    }
+
+    bool Mode(const char *op, mode_t mode)
+    {
+        value = mode & 07777;
+        return Reject(op, "permission-policy");
+    }
+};
+
+#ifndef DEBUG_NO_ERROR_ON_XML_OPEN_FAIL
+template<size_t N>
+void EscapeXmlLog(char (&out)[N], const std::string &text)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t n = 0;
+    for (unsigned char c : text)
+    {
+        if (n + 4 + sizeof("[truncated]") > N)
+        {
+            memcpy(out + n, "[truncated]", sizeof("[truncated]"));
+            return;
+        }
+        if (c < 32 || c >= 127 || c == '"' || c == '\\')
+        {
+            out[n++] = '\\';
+            out[n++] = 'x';
+            out[n++] = hex[c >> 4];
+            out[n++] = hex[c & 15];
+        }
+        else out[n++] = c;
+    }
+    out[n] = 0;
+}
+
+void XmlDetail(char (&out)[256], const char *label, const XmlFailure &failure)
+{
+    if (!failure.operation) return;
+    char extra[160] = {};
+    if (failure.error)
+    {
+        char description[112] = {};
+        try
+        {
+            EscapeXmlLog(description, std::error_code(failure.error, std::generic_category()).message());
+        }
+        catch (...) {} // The numeric error remains available.
+        std::snprintf(extra, sizeof(extra), " errno=%d error=\"%s\"", failure.error, description);
+    }
+    else if (!strcmp(failure.reason, "permission-policy"))
+        std::snprintf(extra, sizeof(extra), " mode=%04lo", failure.value);
+    else if (!strcmp(failure.reason, "unsupported-filesystem"))
+        std::snprintf(extra, sizeof(extra), " type=0x%lx", failure.value);
+
+    std::snprintf(out, sizeof(out), " %s=%s phase=%s reason=%s%s",
+                  label, failure.operation, failure.phase, failure.reason, extra);
+}
+
+void LogXmlTransition(const std::string &path, const XmlFailure &failure, const XmlFailure &cleanup)
+{
+    const bool failed = failure.operation || cleanup.operation;
+    char primary[256] = {}, secondary[256] = {}, escaped[440], message[1024];
+    XmlDetail(primary, "op", failure);
+    XmlDetail(secondary, "cleanup", cleanup);
+    EscapeXmlLog(escaped, path);
+    std::snprintf(message, sizeof(message), "XML publication %s%s%s path=\"%s\"",
+                  failed ? "failed" : "recovered", primary, secondary, escaped);
+#ifdef RUN_AS_DAEMON
+    csyslog::syslog(failed ? LOG_ERR : LOG_INFO, "%s", message);
+#else
+    (failed ? std::cerr : std::cout) << message << std::endl;
+#endif
+}
+#endif
+
+bool XmlDirectory(const std::string &path, struct stat &info, XmlFailure &failure)
 {
     struct statfs fs;
-    if (::stat(path.c_str(), &info) || !S_ISDIR(info.st_mode) ||
-        (info.st_uid != 0 && info.st_uid != ::geteuid()) ||
-        (info.st_mode & 0022) || ::listxattr(path.c_str(), NULL, 0) != 0 ||
-        ::statfs(path.c_str(), &fs))
-        return false;
+    if (::stat(path.c_str(), &info)) return failure.System("stat-parent", errno);
+    if (!S_ISDIR(info.st_mode)) return failure.Reject("parent", "not-directory");
+    if (info.st_uid != 0 && info.st_uid != ::geteuid())
+        return failure.Reject("parent", "untrusted-owner");
+    if (info.st_mode & 0022) return failure.Mode("parent", info.st_mode);
+    if (!failure.Attributes("listxattr-parent", ::listxattr(path.c_str(), NULL, 0))) return false;
+    if (::statfs(path.c_str(), &fs)) return failure.System("statfs-parent", errno);
 
     // Limit automatic replacement to known local filesystem types.
-    return fs.f_type == EXT4_SUPER_MAGIC || fs.f_type == TMPFS_MAGIC ||
+    if (fs.f_type == EXT4_SUPER_MAGIC || fs.f_type == TMPFS_MAGIC ||
            fs.f_type == XFS_SUPER_MAGIC || fs.f_type == BTRFS_SUPER_MAGIC ||
-           fs.f_type == F2FS_SUPER_MAGIC;
+           fs.f_type == F2FS_SUPER_MAGIC) return true;
+    failure.value = fs.f_type;
+    return failure.Reject("parent", "unsupported-filesystem");
 }
 
 struct XmlTarget
@@ -1110,45 +1219,59 @@ struct XmlTarget
         return mode;
     }
 
-    bool Resolve(const std::string &name)
+    bool Resolve(const std::string &name, XmlFailure &failure)
     {
-        if (name.empty() || name[0] != '/' || name.back() == '/') return false;
+        if (name.empty() || name[0] != '/' || name.back() == '/')
+            return failure.Reject("path", "invalid-path");
         const std::string::size_type slash = name.rfind('/');
         const std::string leaf = name.substr(slash + 1);
-        if (leaf == "." || leaf == "..") return false;
+        if (leaf == "." || leaf == "..") return failure.Reject("path", "invalid-path");
 
         // A missing leaf is different from a dangling link. Resolve the
         // latter only if its target exists, never rename over the link.
         struct stat entry;
         exists = ::lstat(name.c_str(), &entry) == 0;
-        if (!exists && errno != ENOENT) return false;
+        if (!exists)
+        {
+            const int saved = errno;
+            if (saved != ENOENT) return failure.System("lstat-path", saved);
+        }
         if (exists && S_ISLNK(entry.st_mode) &&
-            entry.st_uid != 0 && entry.st_uid != ::geteuid()) return false;
+            entry.st_uid != 0 && entry.st_uid != ::geteuid())
+            return failure.Reject("symlink", "untrusted-owner");
         const std::string dir = name.substr(0, slash + 1);
-        if (!XmlDirectory(dir, parent)) return false;
+        if (!XmlDirectory(dir, parent, failure)) return false;
         char resolved[PATH_MAX];
-        if (!::realpath(exists ? name.c_str() : dir.c_str(), resolved)) return false;
+        if (!::realpath(exists ? name.c_str() : dir.c_str(), resolved))
+            return failure.System("realpath", errno);
         path = resolved;
         if (!exists) path += (path == "/" ? "" : "/") + leaf;
         directory = path.substr(0, path.rfind('/') + 1);
-        if (directory != dir && !XmlDirectory(directory, parent)) return false;
+        if (directory != dir && !XmlDirectory(directory, parent, failure)) return false;
         if (!exists) return true;
 
         // A rename must not bypass file write restrictions or discard ACLs,
         // labels, hard links or other nonstandard access policy.
-        return ::lstat(path.c_str(), &file) == 0 && S_ISREG(file.st_mode) &&
-               file.st_nlink == 1 && !(ReplacementMode(name) & (07000 | 0111 | 0022)) &&
-               (file.st_mode & 0600) == 0600 && ::access(path.c_str(), W_OK) == 0 &&
-               ::llistxattr(path.c_str(), NULL, 0) == 0;
+        if (::lstat(path.c_str(), &file)) return failure.System("lstat-target", errno);
+        if (!S_ISREG(file.st_mode)) return failure.Reject("target", "not-regular");
+        if (file.st_nlink != 1) return failure.Reject("target", "link-count");
+        if ((ReplacementMode(name) & (07000 | 0111 | 0022)) || (file.st_mode & 0600) != 0600)
+            return failure.Mode("target", file.st_mode);
+        if (::access(path.c_str(), W_OK)) return failure.System("access-target-W_OK", errno);
+        return failure.Attributes("llistxattr-target", ::llistxattr(path.c_str(), NULL, 0));
     }
 
-    bool Unchanged(const std::string &name) const
+    bool Unchanged(const std::string &name, XmlFailure &failure) const
     {
         XmlTarget now;
-        return now.Resolve(name) && path == now.path && exists == now.exists &&
-               SameXmlFile(parent, now.parent) &&
-               (!exists || (SameXmlFile(file, now.file) && file.st_uid == now.file.st_uid &&
-                file.st_gid == now.file.st_gid && file.st_mode == now.file.st_mode));
+        if (!now.Resolve(name, failure)) return false;
+        if (path != now.path || exists != now.exists || (exists && !SameXmlFile(file, now.file)))
+            return failure.Reject("target", "identity-mismatch");
+        if (!SameXmlFile(parent, now.parent)) return failure.Reject("parent", "identity-mismatch");
+        if (exists && (file.st_uid != now.file.st_uid || file.st_gid != now.file.st_gid ||
+                       file.st_mode != now.file.st_mode))
+            return failure.Reject("target", "metadata-mismatch");
+        return true;
     }
 };
 
@@ -1159,95 +1282,114 @@ public:
     XmlPublication(const XmlPublication &) = delete;
     XmlPublication &operator=(const XmlPublication &) = delete;
 
-    ~XmlPublication()
-    {
-        Cleanup();
-        if (m_Fd >= 0) ::close(m_Fd);
-    }
+    ~XmlPublication() { Cleanup(); }
 
     bool Open()
     {
-        stage = "target path, directory, permissions or metadata require review";
-        if (!m_Target.Resolve(m_Name)) return false;
-        stage = "create private temporary file";
+        if (!m_Target.Resolve(m_Name, failure)) return false;
+        failure.phase = "stage";
         m_Temp = m_Target.directory + ".xlxd-status-XXXXXX";
         m_Fd = ::mkostemp(&m_Temp[0], O_CLOEXEC);
-        if (m_Fd < 0) return false;
-        stage = "identify temporary file";
+        if (m_Fd < 0) return failure.System("mkostemp", errno);
         m_Owned = true;
-        m_Identified = ::fstat(m_Fd, &m_Identity) == 0;
-        if (!m_Identified) return false;
-        if (!S_ISREG(m_Identity.st_mode) || (m_Identity.st_mode & 077) ||
-            m_Identity.st_size || !Matches() || ::flistxattr(m_Fd, NULL, 0) != 0)
-            return false;
+        if (::fstat(m_Fd, &m_Identity)) return failure.System("fstat-initial", errno);
+        m_Identified = true;
+        if (!S_ISREG(m_Identity.st_mode) || (m_Identity.st_mode & 077) || m_Identity.st_size)
+            return failure.Reject("temporary", "invalid-private-file");
+        if (!Matches(failure) ||
+            !failure.Attributes("flistxattr-initial", ::flistxattr(m_Fd, NULL, 0))) return false;
         // A restrictive umask may even remove owner write access.
-        if ((m_Identity.st_mode & 0600) != 0600 && ::fchmod(m_Fd, 0600)) return false;
+        if ((m_Identity.st_mode & 0600) != 0600 && ::fchmod(m_Fd, 0600))
+            return failure.System("fchmod-private", errno);
 
-        stage = "open temporary stream";
         output.open(m_Temp.c_str(), std::ios::out | std::ios::app);
-        return output.is_open() && Matches() && output.tellp() == 0;
+        if (!output.is_open()) return failure.Reject("open", "stream-failure");
+        if (!Matches(failure)) return false;
+        const std::streamoff start = output.tellp();
+        if (start < 0) return failure.Reject("tellp-initial", "stream-failure");
+        return start == 0 || failure.Reject("temporary", "nonempty-file");
     }
 
     bool Finish()
     {
-        stage = "serialize";
-        if (!output.good()) return false;
-        stage = "flush";
+        if (!output.good()) return failure.Reject("serialize", "stream-failure");
         output.flush();
-        if (!output.good()) return false;
+        if (!output.good()) return failure.Reject("flush", "stream-failure");
         const std::streamoff length = output.tellp();
-        stage = "close temporary stream";
+        if (length < 0) return failure.Reject("tellp", "stream-failure");
+        if (!length) return failure.Reject("tellp", "empty-report");
         output.close();
-        if (output.fail() || length <= 0) return false;
+        if (output.fail()) return failure.Reject("close-stream", "stream-failure");
 
-        stage = "prepare or verify access metadata";
         const struct stat &owner = m_Target.exists ? m_Target.file : m_Identity;
         const mode_t mode = m_Target.ReplacementMode(m_Name);
         if ((owner.st_uid != m_Identity.st_uid || owner.st_gid != m_Identity.st_gid) &&
-            ::fchown(m_Fd, owner.st_uid, owner.st_gid)) return false;
-        if (mode != 0600 && ::fchmod(m_Fd, mode)) return false;
+            ::fchown(m_Fd, owner.st_uid, owner.st_gid)) return failure.System("fchown", errno);
+        if (mode != 0600 && ::fchmod(m_Fd, mode)) return failure.System("fchmod-final", errno);
         struct stat finalInfo;
-        if (::fstat(m_Fd, &finalInfo) || finalInfo.st_size != length ||
-            finalInfo.st_uid != owner.st_uid || finalInfo.st_gid != owner.st_gid ||
-            (finalInfo.st_mode & 07777) != mode || ::flistxattr(m_Fd, NULL, 0) != 0)
-            return false;
+        if (::fstat(m_Fd, &finalInfo)) return failure.System("fstat-final", errno);
+        if (finalInfo.st_size != length || finalInfo.st_uid != owner.st_uid ||
+            finalInfo.st_gid != owner.st_gid || (finalInfo.st_mode & 07777) != mode)
+            return failure.Reject("temporary", "metadata-mismatch");
+        if (!failure.Attributes("flistxattr-final", ::flistxattr(m_Fd, NULL, 0))) return false;
 
-        stage = "close temporary descriptor";
-        const int fd = m_Fd;
-        m_Fd = -1; // Never retry a failed close on a potentially reused number.
-        if (::close(fd)) return false;
-        stage = "revalidate target and temporary file";
-        return m_Target.Unchanged(m_Name) && Matches();
+        if (!CloseDescriptor(failure)) return false;
+        failure.phase = "revalidate";
+        return m_Target.Unchanged(m_Name, failure) && Matches(failure);
     }
 
     bool Commit()
     {
-        stage = "rename";
-        if (::rename(m_Temp.c_str(), m_Target.path.c_str())) return false;
+        failure.phase = "commit";
+        if (::rename(m_Temp.c_str(), m_Target.path.c_str())) return failure.System("rename", errno);
         m_Owned = false;
         return true;
     }
 
-    bool Cleanup()
+    void Cleanup()
     {
-        if (output.is_open()) output.close();
-        if (!m_Owned) return true;
+        if (!m_Owned) return;
         m_Owned = false;
-        // A failed initial stat still leaves an exclusive descriptor. Only
-        // remove the name if we can establish its identity during cleanup.
-        if (!m_Identified && ::fstat(m_Fd, &m_Identity)) return false;
-        return Matches() && ::unlink(m_Temp.c_str()) == 0;
+        cleanup.phase = "cleanup";
+        bool streamFailed = false;
+        if (output.is_open())
+        {
+            output.clear(); // Separate close failure from the saved stream error.
+            output.close();
+            streamFailed = output.fail();
+        }
+        // Give a possible orphan priority over secondary close errors.
+        if (!m_Identified && ::fstat(m_Fd, &m_Identity))
+            cleanup.System("fstat-retry", errno);
+        else if (Matches(cleanup) && ::unlink(m_Temp.c_str()))
+            cleanup.System("unlink", errno);
+        if (!cleanup.operation && streamFailed) cleanup.Reject("close-stream", "stream-failure");
+        if (m_Fd >= 0) CloseDescriptor(cleanup);
     }
 
     std::ofstream output;
-    const char *stage = NULL;
+    XmlFailure failure, cleanup;
 
 private:
-    bool Matches() const
+    bool CloseDescriptor(XmlFailure &problem)
+    {
+        const int fd = m_Fd;
+        m_Fd = -1; // Never retry a failed close on a potentially reused number.
+        if (::close(fd))
+        {
+            const int saved = errno;
+            if (!problem.operation) problem.System("close-descriptor", saved);
+            return false;
+        }
+        return true;
+    }
+
+    bool Matches(XmlFailure &problem) const
     {
         struct stat info;
-        return ::lstat(m_Temp.c_str(), &info) == 0 && info.st_nlink == 1 &&
-               SameXmlFile(info, m_Identity);
+        if (::lstat(m_Temp.c_str(), &info)) return problem.System("lstat-temporary", errno);
+        return (info.st_nlink == 1 && SameXmlFile(info, m_Identity)) ||
+               problem.Reject("temporary", "identity-mismatch");
     }
 
     const std::string &m_Name;
@@ -1262,28 +1404,30 @@ private:
 void CReflector::XmlReportThread(CReflector *This)
 {
     const std::string path = g_Config.GetPath("XML_PATH");
+#ifndef DEBUG_NO_ERROR_ON_XML_OPEN_FAIL
     bool failed = false, cleanupFailed = false;
+#endif
     while (!This->IsStopping())
     {
         {
             XmlPublication report(path);
-            bool ok = report.Open();
-            if (ok)
+            bool committed = false;
+            if (report.Open())
             {
                 This->WriteXmlFile(report.output);
-                ok = report.Finish();
-                if (ok && !This->IsStopping()) ok = report.Commit();
+                if (report.Finish() && !This->IsStopping()) committed = report.Commit();
             }
-            const bool cleaned = report.Cleanup();
+            report.Cleanup();
 #ifndef DEBUG_NO_ERROR_ON_XML_OPEN_FAIL
-            if ((!failed && !ok) || (!cleaned && !cleanupFailed))
-                std::cout << "XML publication failed: " << report.stage
-                          << (cleaned ? "" : " (temporary cleanup failed)") << std::endl;
-            else if (failed && ok && cleaned && !This->IsStopping())
-                std::cout << "XML publication recovered" << std::endl;
+            const bool problem = report.failure.operation || report.cleanup.operation;
+            if ((!failed && problem) || (!cleanupFailed && report.cleanup.operation) ||
+                (failed && committed && !problem && !This->IsStopping()))
+                LogXmlTransition(path, report.failure, report.cleanup);
+            failed = problem;
+            cleanupFailed = report.cleanup.operation != nullptr;
+#else
+            (void)committed;
 #endif
-            failed = !ok || !cleaned;
-            cleanupFailed = !cleaned;
         }
         if (!This->IsStopping())
             CTimePoint::TaskSleepFor(XML_UPDATE_PERIOD * 1000);
