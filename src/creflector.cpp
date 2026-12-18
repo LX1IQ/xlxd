@@ -48,6 +48,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 #include "creflector.h"
+#include "cxmlrecord.h"
 #include "cgatekeeper.h"
 #include "cdmriddirfile.h"
 #include "cdmriddirhttp.h"
@@ -1871,6 +1872,72 @@ char CReflector::GetStreamModule(CPacketStream *stream)
 ////////////////////////////////////////////////////////////////////////////////////////
 // xml helpers
 
+namespace
+{
+template<typename Collection>
+class XmlCollectionLock
+{
+public:
+    explicit XmlCollectionLock(Collection &list) : m_List(list) { m_List.Lock(); }
+    ~XmlCollectionLock() { m_List.Unlock(); }
+    XmlCollectionLock(const XmlCollectionLock &) = delete;
+    XmlCollectionLock &operator=(const XmlCollectionLock &) = delete;
+
+private:
+    Collection &m_List;
+};
+
+// Allocate one section outside the lock. A growing list can force a fresh
+// sizing pass, but must never cause allocation under lock or a partial report.
+template<typename Row, typename Collection, typename Select>
+bool WriteXmlRows(std::ofstream &out, Collection &list, Select select)
+{
+    for (int attempt = 0; attempt < 3 && out.good(); ++attempt)
+    {
+        int capacity;
+        {
+            XmlCollectionLock<Collection> lock(list);
+            capacity = list.GetSize();
+        }
+        if (capacity == 0) return true;
+        std::vector<Row> rows;
+        if (capacity < 0 || static_cast<size_t>(capacity) > rows.max_size()) break;
+        try
+        {
+            rows.resize(capacity);
+        }
+        catch (const std::bad_alloc &)
+        {
+            break;
+        }
+
+        int used = 0;
+        bool valid = true;
+        {
+            XmlCollectionLock<Collection> lock(list);
+            const int count = list.GetSize();
+            if (count < 0) break;
+            if (count > capacity) continue;
+            for (int i = 0; i < count; ++i)
+            {
+                auto *item = select(i);
+                if (item && !item->CaptureXml(rows[used++]))
+                {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (!valid) break;
+        for (int i = 0; i < used && out.good(); ++i)
+            rows[i].WriteXml(out);
+        return out.good();
+    }
+    out.setstate(std::ios::failbit);
+    return false;
+}
+}
+
 void CReflector::WriteXmlFile(std::ofstream &xmlFile, std::uint64_t *sampled)
 {
     // write header
@@ -1886,47 +1953,22 @@ void CReflector::WriteXmlFile(std::ofstream &xmlFile, std::uint64_t *sampled)
     CCallsign callsign(m_Callsign);
     const char *name = callsign;
 
-    // linked peers
-    xmlFile << "<" << name << "linked peers>" << std::endl;
-    // lock
-    CPeers *peers = GetPeers();
-    // iterate on peers
-    for ( int i = 0; i < peers->GetSize(); i++ )
-    {
-        peers->GetPeer(i)->WriteXml(xmlFile);
-    }
-    // unlock
-    ReleasePeers();
-    xmlFile << "</" << name << "linked peers>" << std::endl;
-    
-    // linked nodes
-    xmlFile << "<" << name << "linked nodes>" << std::endl;
-    // lock
-    CClients *clients = GetClients();
-    // iterate on clients
-    for ( int i = 0; i < clients->GetSize(); i++ )
-    {
-        if ( clients->GetClient(i)->IsNode() )
-        {
-            clients->GetClient(i)->WriteXml(xmlFile);
-        }
-    }
-    // unlock
-    ReleaseClients();
-    xmlFile << "</" << name << "linked nodes>" << std::endl;
-    
-    // last heard users
-    xmlFile << "<" << name << "heard users>" << std::endl;
-    // lock
-    CUsers *users = GetUsers();
-    // iterate on users
-    for ( int i = 0; i < users->GetSize(); i++ )
-    {
-        users->GetUser(i)->WriteXml(xmlFile);
-    }
-    // unlock
-    ReleaseUsers();
-    xmlFile << "</" << name << "heard users>" << std::endl;
+    xmlFile << "<" << name << "linked peers>\n";
+    if (!WriteXmlRows<CXmlPeer>(xmlFile, m_Peers,
+            [this](int i) { return m_Peers.GetPeer(i); })) return;
+    xmlFile << "</" << name << "linked peers>\n";
+
+    xmlFile << "<" << name << "linked nodes>\n";
+    if (!WriteXmlRows<CXmlNode>(xmlFile, m_Clients, [this](int i) {
+        CClient *client = m_Clients.GetClient(i);
+        return client->IsNode() ? client : nullptr;
+    })) return;
+    xmlFile << "</" << name << "linked nodes>\n";
+
+    xmlFile << "<" << name << "heard users>\n";
+    if (!WriteXmlRows<CXmlStation>(xmlFile, m_Users,
+            [this](int i) { return m_Users.GetUser(i); })) return;
+    xmlFile << "</" << name << "heard users>\n";
 
     if (!g_Config.IsEchoEnabled()) return;
     const char module = g_Config.GetEchoModule();

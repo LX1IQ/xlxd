@@ -6,6 +6,9 @@
 //  Copyright © 2016 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //  Copyright 2026 Andy Taylor (MW0MWZ)
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -37,6 +40,8 @@
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // class
+
+struct CXmlPeer;
 
 class CPeer
 {
@@ -77,6 +82,7 @@ public:
     CClient *GetClient(int);
     
     // reporting
+    bool CaptureXml(CXmlPeer &) const;
     virtual void WriteXml(std::ofstream &);
     virtual void GetJsonObject(char *, size_t);
     

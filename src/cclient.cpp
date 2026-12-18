@@ -6,6 +6,9 @@
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //  Copyright 2026 Andy Taylor (MW0MWZ)
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -26,6 +29,7 @@
 #include "main.h"
 #include <string.h>
 #include "cclient.h"
+#include "cxmlrecord.h"
 
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -92,23 +96,25 @@ bool CClient::operator ==(const CClient &client) const
 ////////////////////////////////////////////////////////////////////////////////////////
 // reporting
 
+bool CClient::CaptureXml(CXmlNode &row) const
+{
+    row.module = m_ReflectorModule;
+    return row.Capture(m_Callsign, m_Ip.GetAddr(), GetProtocolName(),
+                       m_ConnectTime, m_LastHeardTime);
+}
+
+void CXmlNode::WriteXml(std::ostream &out) const
+{
+    out << "<NODE>\n";
+    Write(out, module);
+    out << "</NODE>\n";
+}
+
 void CClient::WriteXml(std::ofstream &xmlFile)
 {
-    xmlFile << "<NODE>" << std::endl;
-    xmlFile << "\t<Callsign>" << m_Callsign << "</Callsign>" << std::endl;
-    xmlFile << "\t<IP>" << m_Ip << "</IP>" << std::endl;
-    xmlFile << "\t<LinkedModule>" << m_ReflectorModule << "</LinkedModule>" << std::endl;
-    xmlFile << "\t<Protocol>" << GetProtocolName() << "</Protocol>" << std::endl;
-    char mbstr[100];
-    if (std::strftime(mbstr, sizeof(mbstr), "%A %c", std::localtime(&m_ConnectTime))) 
-    {
-        xmlFile << "\t<ConnectTime>" << mbstr << "</ConnectTime>" << std::endl;
-    }
-    if (std::strftime(mbstr, sizeof(mbstr), "%A %c", std::localtime(&m_LastHeardTime)))
-    {
-        xmlFile << "\t<LastHeardTime>" << mbstr << "</LastHeardTime>" << std::endl;
-    }
-    xmlFile << "</NODE>" << std::endl;
+    CXmlNode row;
+    if (CaptureXml(row)) row.WriteXml(xmlFile);
+    else xmlFile.setstate(std::ios::failbit);
 }
 
 void CClient::GetJsonObject(char *sz, size_t size)

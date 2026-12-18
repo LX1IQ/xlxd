@@ -6,6 +6,9 @@
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //  Copyright 2026 Andy Taylor (MW0MWZ)
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -26,6 +29,7 @@
 #include "main.h"
 #include <string.h>
 #include "cuser.h"
+#include "cxmlrecord.h"
 
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -72,20 +76,32 @@ bool CUser::operator <(const CUser &user) const
 ////////////////////////////////////////////////////////////////////////////////////////
 // reporting
 
+bool CUser::CaptureXml(CXmlStation &row) const
+{
+    row.my.Capture(m_My);
+    row.viaNode.Capture(m_Rpt1);
+    row.viaPeer.Capture(m_Xlx);
+    row.module = m_Rpt2.GetModule();
+    row.heard = m_LastHeardTime;
+    return true;
+}
+
+void CXmlStation::WriteXml(std::ostream &out) const
+{
+    out << "<STATION>\n";
+    out << "\t<Callsign>" << my << "</Callsign>\n"
+        << "\t<Via node>" << viaNode << "</Via node>\n"
+        << "\t<On module>" << module << "</On module>\n"
+        << "\t<Via peer>" << viaPeer << "</Via peer>\n";
+    WriteXmlTime(out, "LastHeardTime", heard);
+    out << "</STATION>\n";
+}
+
 void CUser::WriteXml(std::ofstream &xmlFile)
 {
-    xmlFile << "<STATION>" << std::endl;
-    xmlFile << "\t<Callsign>" << m_My << "</Callsign>" << std::endl;
-    xmlFile << "\t<Via node>" << m_Rpt1 << "</Via node>" << std::endl;
-    xmlFile << "\t<On module>" << m_Rpt2.GetModule() << "</On module>" << std::endl;
-    xmlFile << "\t<Via peer>" << m_Xlx << "</Via peer>" << std::endl;
-
-    char mbstr[100];
-    if (std::strftime(mbstr, sizeof(mbstr), "%A %c", std::localtime(&m_LastHeardTime)))
-    {
-        xmlFile << "\t<LastHeardTime>" << mbstr << "</LastHeardTime>" << std::endl;
-    }
-    xmlFile << "</STATION>" << std::endl;
+    CXmlStation row;
+    if (CaptureXml(row)) row.WriteXml(xmlFile);
+    else xmlFile.setstate(std::ios::failbit);
 }
 
 void CUser::GetJsonObject(char *sz, size_t size)

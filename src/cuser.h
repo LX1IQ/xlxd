@@ -6,6 +6,9 @@
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //  Copyright 2026 Andy Taylor (MW0MWZ)
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -31,6 +34,8 @@
 
 ////////////////////////////////////////////////////////////////////////////////////////
 
+struct CXmlStation;
+
 class CUser
 {
 public:
@@ -50,6 +55,7 @@ public:
     bool operator <(const CUser &) const;
 
     // reporting
+    bool CaptureXml(CXmlStation &) const;
     void WriteXml(std::ofstream &);
     void GetJsonObject(char *, size_t);
 

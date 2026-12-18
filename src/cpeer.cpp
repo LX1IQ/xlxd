@@ -6,6 +6,9 @@
 //  Copyright © 2016 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //  Copyright 2026 Andy Taylor (MW0MWZ)
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -27,6 +30,7 @@
 #include <string.h>
 #include "creflector.h"
 #include "cpeer.h"
+#include "cxmlrecord.h"
 
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -138,23 +142,26 @@ CClient *CPeer::GetClient(int i)
 ////////////////////////////////////////////////////////////////////////////////////////
 // reporting
 
+bool CPeer::CaptureXml(CXmlPeer &row) const
+{
+    std::memcpy(row.modules, m_ReflectorModules, sizeof(row.modules));
+    if (row.modules[sizeof(row.modules) - 1] != 0) return false;
+    return row.Capture(m_Callsign, m_Ip.GetAddr(), GetProtocolName(),
+                       m_ConnectTime, m_LastHeardTime);
+}
+
+void CXmlPeer::WriteXml(std::ostream &out) const
+{
+    out << "<PEER>\n";
+    Write(out, modules);
+    out << "</PEER>\n";
+}
+
 void CPeer::WriteXml(std::ofstream &xmlFile)
 {
-    xmlFile << "<PEER>" << std::endl;
-    xmlFile << "\t<Callsign>" << m_Callsign << "</Callsign>" << std::endl;
-    xmlFile << "\t<IP>" << m_Ip << "</IP>" << std::endl;
-    xmlFile << "\t<LinkedModule>" << m_ReflectorModules << "</LinkedModule>" << std::endl;
-    xmlFile << "\t<Protocol>" << GetProtocolName() << "</Protocol>" << std::endl;
-    char mbstr[100];
-    if (std::strftime(mbstr, sizeof(mbstr), "%A %c", std::localtime(&m_ConnectTime)))
-    {
-        xmlFile << "\t<ConnectTime>" << mbstr << "</ConnectTime>" << std::endl;
-    }
-    if (std::strftime(mbstr, sizeof(mbstr), "%A %c", std::localtime(&m_LastHeardTime)))
-    {
-        xmlFile << "\t<LastHeardTime>" << mbstr << "</LastHeardTime>" << std::endl;
-    }
-    xmlFile << "</PEER>" << std::endl;
+    CXmlPeer row;
+    if (CaptureXml(row)) row.WriteXml(xmlFile);
+    else xmlFile.setstate(std::ios::failbit);
 }
 
 void CPeer::GetJsonObject(char *sz, size_t size)

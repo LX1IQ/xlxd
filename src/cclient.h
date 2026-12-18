@@ -56,6 +56,8 @@ struct CEchoLink
     std::atomic<bool> valid{true};
 };
 
+struct CXmlNode;
+
 class CClient
 {
 public:
@@ -142,6 +144,7 @@ public:
     static double GetRandomJitter(double maxJitter);
     
     // reporting
+    bool CaptureXml(CXmlNode &) const;
     virtual void WriteXml(std::ofstream &);
     virtual void GetJsonObject(char *, size_t);
 
