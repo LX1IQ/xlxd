@@ -32,6 +32,15 @@
 #include <chrono>
 #include <memory>
 #include <random>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/magic.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <sys/xattr.h>
+#include <unistd.h>
 #include "creflector.h"
 #include "cgatekeeper.h"
 #include "cdmriddirfile.h"
@@ -1060,30 +1069,214 @@ void CReflector::RouterThread(CReflector *This, CPacketStream *streamIn)
 ////////////////////////////////////////////////////////////////////////////////////////
 // report threads
 
+namespace
+{
+// One publisher in a stable, administrator-controlled hierarchy. The C++11
+// serializer needs a pathname, so never reopen a sibling in a shared directory.
+bool SameXmlFile(const struct stat &a, const struct stat &b)
+{
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+bool XmlDirectory(const std::string &path, struct stat &info)
+{
+    struct statfs fs;
+    if (::stat(path.c_str(), &info) || !S_ISDIR(info.st_mode) ||
+        (info.st_uid != 0 && info.st_uid != ::geteuid()) ||
+        (info.st_mode & 0022) || ::listxattr(path.c_str(), NULL, 0) != 0 ||
+        ::statfs(path.c_str(), &fs))
+        return false;
+
+    // Limit automatic replacement to known local filesystem types.
+    return fs.f_type == EXT4_SUPER_MAGIC || fs.f_type == TMPFS_MAGIC ||
+           fs.f_type == XFS_SUPER_MAGIC || fs.f_type == BTRFS_SUPER_MAGIC ||
+           fs.f_type == F2FS_SUPER_MAGIC;
+}
+
+struct XmlTarget
+{
+    std::string path, directory;
+    struct stat parent{}, file{};
+    bool exists = false;
+
+    bool Resolve(const std::string &name)
+    {
+        if (name.empty() || name[0] != '/' || name.back() == '/') return false;
+        const std::string::size_type slash = name.rfind('/');
+        const std::string leaf = name.substr(slash + 1);
+        if (leaf == "." || leaf == "..") return false;
+
+        // A missing leaf is different from a dangling link. Resolve the
+        // latter only if its target exists, never rename over the link.
+        struct stat entry;
+        exists = ::lstat(name.c_str(), &entry) == 0;
+        if (!exists && errno != ENOENT) return false;
+        if (exists && S_ISLNK(entry.st_mode) &&
+            entry.st_uid != 0 && entry.st_uid != ::geteuid()) return false;
+        const std::string dir = name.substr(0, slash + 1);
+        if (!XmlDirectory(dir, parent)) return false;
+        char resolved[PATH_MAX];
+        if (!::realpath(exists ? name.c_str() : dir.c_str(), resolved)) return false;
+        path = resolved;
+        if (!exists) path += (path == "/" ? "" : "/") + leaf;
+        directory = path.substr(0, path.rfind('/') + 1);
+        if (directory != dir && !XmlDirectory(directory, parent)) return false;
+        if (!exists) return true;
+
+        // A rename must not bypass file write restrictions or discard ACLs,
+        // labels, hard links or other nonstandard access policy.
+        return ::lstat(path.c_str(), &file) == 0 && S_ISREG(file.st_mode) &&
+               file.st_nlink == 1 && !(file.st_mode & (07000 | 0111 | 0022)) &&
+               (file.st_mode & 0600) == 0600 && ::access(path.c_str(), W_OK) == 0 &&
+               ::llistxattr(path.c_str(), NULL, 0) == 0;
+    }
+
+    bool Unchanged(const std::string &name) const
+    {
+        XmlTarget now;
+        return now.Resolve(name) && path == now.path && exists == now.exists &&
+               SameXmlFile(parent, now.parent) &&
+               (!exists || (SameXmlFile(file, now.file) && file.st_uid == now.file.st_uid &&
+                file.st_gid == now.file.st_gid && file.st_mode == now.file.st_mode));
+    }
+};
+
+class XmlPublication
+{
+public:
+    explicit XmlPublication(const std::string &name) : m_Name(name) {}
+    XmlPublication(const XmlPublication &) = delete;
+    XmlPublication &operator=(const XmlPublication &) = delete;
+
+    ~XmlPublication()
+    {
+        Cleanup();
+        if (m_Fd >= 0) ::close(m_Fd);
+    }
+
+    bool Open()
+    {
+        stage = "target path, directory, permissions or metadata require review";
+        if (!m_Target.Resolve(m_Name)) return false;
+        stage = "create private temporary file";
+        m_Temp = m_Target.directory + ".xlxd-status-XXXXXX";
+        m_Fd = ::mkostemp(&m_Temp[0], O_CLOEXEC);
+        if (m_Fd < 0) return false;
+        stage = "identify temporary file";
+        m_Owned = true;
+        m_Identified = ::fstat(m_Fd, &m_Identity) == 0;
+        if (!m_Identified) return false;
+        if (!S_ISREG(m_Identity.st_mode) || (m_Identity.st_mode & 077) ||
+            m_Identity.st_size || !Matches() || ::flistxattr(m_Fd, NULL, 0) != 0)
+            return false;
+        // A restrictive umask may even remove owner write access.
+        if ((m_Identity.st_mode & 0600) != 0600 && ::fchmod(m_Fd, 0600)) return false;
+
+        stage = "open temporary stream";
+        output.open(m_Temp.c_str(), std::ios::out | std::ios::app);
+        return output.is_open() && Matches() && output.tellp() == 0;
+    }
+
+    bool Finish()
+    {
+        stage = "serialize";
+        if (!output.good()) return false;
+        stage = "flush";
+        output.flush();
+        if (!output.good()) return false;
+        const std::streamoff length = output.tellp();
+        stage = "close temporary stream";
+        output.close();
+        if (output.fail() || length <= 0) return false;
+
+        stage = "prepare or verify access metadata";
+        const struct stat &owner = m_Target.exists ? m_Target.file : m_Identity;
+        const mode_t mode = m_Target.exists ? owner.st_mode & 0777 :
+                            (m_Name == XML_PATH ? 0644 : 0600);
+        if ((owner.st_uid != m_Identity.st_uid || owner.st_gid != m_Identity.st_gid) &&
+            ::fchown(m_Fd, owner.st_uid, owner.st_gid)) return false;
+        if (mode != 0600 && ::fchmod(m_Fd, mode)) return false;
+        struct stat finalInfo;
+        if (::fstat(m_Fd, &finalInfo) || finalInfo.st_size != length ||
+            finalInfo.st_uid != owner.st_uid || finalInfo.st_gid != owner.st_gid ||
+            (finalInfo.st_mode & 07777) != mode || ::flistxattr(m_Fd, NULL, 0) != 0)
+            return false;
+
+        stage = "close temporary descriptor";
+        const int fd = m_Fd;
+        m_Fd = -1; // Never retry a failed close on a potentially reused number.
+        if (::close(fd)) return false;
+        stage = "revalidate target and temporary file";
+        return m_Target.Unchanged(m_Name) && Matches();
+    }
+
+    bool Commit()
+    {
+        stage = "rename";
+        if (::rename(m_Temp.c_str(), m_Target.path.c_str())) return false;
+        m_Owned = false;
+        return true;
+    }
+
+    bool Cleanup()
+    {
+        if (output.is_open()) output.close();
+        if (!m_Owned) return true;
+        m_Owned = false;
+        // A failed initial stat still leaves an exclusive descriptor. Only
+        // remove the name if we can establish its identity during cleanup.
+        if (!m_Identified && ::fstat(m_Fd, &m_Identity)) return false;
+        return Matches() && ::unlink(m_Temp.c_str()) == 0;
+    }
+
+    std::ofstream output;
+    const char *stage = NULL;
+
+private:
+    bool Matches() const
+    {
+        struct stat info;
+        return ::lstat(m_Temp.c_str(), &info) == 0 && info.st_nlink == 1 &&
+               SameXmlFile(info, m_Identity);
+    }
+
+    const std::string &m_Name;
+    XmlTarget m_Target;
+    std::string m_Temp;
+    struct stat m_Identity{};
+    int m_Fd = -1;
+    bool m_Owned = false, m_Identified = false;
+};
+}
+
 void CReflector::XmlReportThread(CReflector *This)
 {
-    while ( !This->m_bStopThreads )
+    const std::string path = g_Config.GetPath("XML_PATH");
+    bool failed = false, cleanupFailed = false;
+    while (!This->IsStopping())
     {
-        // report to xml file
-        std::ofstream xmlFile;
-        xmlFile.open(g_Config.GetPath("XML_PATH"), std::ios::out | std::ios::trunc);
-        if ( xmlFile.is_open() )
         {
-            // write xml file
-            This->WriteXmlFile(xmlFile);
-
-            // and close file
-            xmlFile.close();
-        }
+            XmlPublication report(path);
+            bool ok = report.Open();
+            if (ok)
+            {
+                This->WriteXmlFile(report.output);
+                ok = report.Finish();
+                if (ok && !This->IsStopping()) ok = report.Commit();
+            }
+            const bool cleaned = report.Cleanup();
 #ifndef DEBUG_NO_ERROR_ON_XML_OPEN_FAIL
-        else
-        {
-            std::cout << "Failed to open " << g_Config.GetPath("XML_PATH")  << std::endl;
-        }
+            if ((!failed && !ok) || (!cleaned && !cleanupFailed))
+                std::cout << "XML publication failed: " << report.stage
+                          << (cleaned ? "" : " (temporary cleanup failed)") << std::endl;
+            else if (failed && ok && cleaned && !This->IsStopping())
+                std::cout << "XML publication recovered" << std::endl;
 #endif
-
-        // and wait a bit
-        CTimePoint::TaskSleepFor(XML_UPDATE_PERIOD * 1000);
+            failed = !ok || !cleaned;
+            cleanupFailed = !cleaned;
+        }
+        if (!This->IsStopping())
+            CTimePoint::TaskSleepFor(XML_UPDATE_PERIOD * 1000);
     }
 }
 

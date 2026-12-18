@@ -46,10 +46,16 @@ class xReflector {
     if ($this->XMLFile != null) {
         $handle = fopen($this->XMLFile, 'r');
         if (!$handle) return false;
-        $size = filesize($this->XMLFile);
-        $this->XMLContent = $size ? fread($handle, $size) : '';
+        // A rename can change the pathname while this handle still reads the old report.
+        $info = fstat($handle);
+        $size = $info !== false ? $info['size'] : 0;
+        $content = false;
+        if (is_int($size) && $size > 0 && ($info['mode'] & 0170000) === 0100000) {
+           $content = stream_get_contents($handle, $size);
+        }
         fclose($handle);
-        if (!$this->XMLContent) return false;
+        if ($content === false || strlen($content) !== $size) return false;
+        $this->XMLContent = $content;
 
         # XLX alphanumeric naming...
         $this->ServiceName = substr($this->XMLContent, strpos($this->XMLContent, "<XLX")+4, 3);
