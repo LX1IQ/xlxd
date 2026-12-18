@@ -8,6 +8,8 @@
       <th class="col-md-2">Linked for</th>
       <th class="col-md-1">Protocol</th>
       <th class="col-md-1">Module</th><?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 
 if ($PageOptions['RepeatersPage']['IPModus'] != 'HideIP') {
    echo '
@@ -19,6 +21,7 @@ if ($PageOptions['RepeatersPage']['IPModus'] != 'HideIP') {
 <?php
 $Reflector->LoadFlags();
 
+$eventNow = time();
 for ($i=0;$i<$Reflector->NodeCount();$i++) {
          
    echo '
@@ -53,8 +56,8 @@ for ($i=0;$i<$Reflector->NodeCount();$i++) {
       }
    }
    echo '</td>
-   <td>'.date("d.m.Y H:i", $Reflector->Nodes[$i]->GetLastHeardTime()).'</td>
-   <td>'.FormatSeconds(time()-$Reflector->Nodes[$i]->GetConnectTime()).' s</td>
+   <td>'.EventDate($Reflector->Nodes[$i]->GetLastHeardTime(), $eventNow).'</td>
+   <td>'.LinkedFor($Reflector->Nodes[$i]->GetConnectTime(), $eventNow).'</td>
    <td>'.SafeOutput($Reflector->Nodes[$i]->GetProtocol()).'</td>
    <td>'.SafeOutput($Reflector->Nodes[$i]->GetLinkedModule()).'</td>';
    if ($PageOptions['RepeatersPage']['IPModus'] != 'HideIP') {

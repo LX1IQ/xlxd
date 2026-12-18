@@ -28,6 +28,8 @@
 #include "main.h"
 #include "ccallsign.h"
 #include <cstring>
+#include <cstdint>
+#include <limits>
 
 // Value records only. No clients, links or conversion buffers survive capture.
 struct CXmlCallsign
@@ -66,6 +68,33 @@ inline void WriteXmlTime(std::ostream &out, const char *tag, std::time_t when)
         out << "\t<" << tag << ">" << text << "</" << tag << ">\n";
 }
 
+// Serialize the captured POSIX seconds without a second calendar conversion
+// or dependence on the output stream's locale, base or integer width.
+inline void WriteXmlEpoch(std::ostream &out, const char *tag, std::time_t when)
+{
+    if (!out) return;
+    if (when < 0 || when == std::time_t(-1))
+    {
+        // Explicitly unavailable: do not fall back to a zone-shifted legacy value.
+        out << "\t<" << tag << "></" << tag << ">\n";
+        return;
+    }
+
+    std::uintmax_t value = static_cast<std::uintmax_t>(when);
+    char digits[std::numeric_limits<std::uintmax_t>::digits10 + 1];
+    char *end = digits + sizeof(digits);
+    char *first = end;
+    do
+    {
+        *--first = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value);
+
+    out << "\t<" << tag << ">";
+    out.write(first, end - first);
+    out << "</" << tag << ">\n";
+}
+
 struct CXmlLink
 {
     std::time_t connected, heard;
@@ -101,6 +130,8 @@ struct CXmlLink
             << "\t<Protocol>" << protocol << "</Protocol>\n";
         WriteXmlTime(out, "ConnectTime", connected);
         WriteXmlTime(out, "LastHeardTime", heard);
+        WriteXmlEpoch(out, "ConnectTimeEpoch", connected);
+        WriteXmlEpoch(out, "LastHeardTimeEpoch", heard);
     }
 };
 

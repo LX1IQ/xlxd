@@ -1,4 +1,6 @@
 <?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 
 $Result = @fopen($CallingHome['ServerURL']."?do=GetReflectorList", "r");
 
@@ -38,6 +40,7 @@ if ($PageOptions['PeerPage']['IPModus'] != 'HideIP') {
 $odd = "";
 $Reflector->LoadFlags();
 
+$eventNow = time();
 for ($i=0;$i<$Reflector->PeerCount();$i++) {
 
    if ($odd == "#FFFFFF") { $odd = "#F1FAFA"; } else { $odd = "#FFFFFF"; }
@@ -60,8 +63,8 @@ for ($i=0;$i<$Reflector->PeerCount();$i++) {
    <td>'.sanitize_output($Name).'</td>';
    }
    echo '
-   <td>'.sanitize_output(date("d.m.Y H:i", $Reflector->Peers[$i]->GetLastHeardTime())).'</td>
-   <td>'.sanitize_output(FormatSeconds(time()-$Reflector->Peers[$i]->GetConnectTime())).' s</td>
+   <td>'.sanitize_output(EventDate($Reflector->Peers[$i]->GetLastHeardTime(), $eventNow)).'</td>
+   <td>'.sanitize_output(LinkedFor($Reflector->Peers[$i]->GetConnectTime(), $eventNow)).'</td>
    <td align="center">'.sanitize_output($Reflector->Peers[$i]->GetProtocol()).'</td>
    <td align="center">'.sanitize_output($Reflector->Peers[$i]->GetLinkedModule()).'</td>';
    if ($PageOptions['PeerPage']['IPModus'] != 'HideIP') {

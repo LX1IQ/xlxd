@@ -1,4 +1,6 @@
 <?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 
 $Result = @fopen($CallingHome['ServerURL']."?do=GetReflectorList", "r");
 
@@ -38,6 +40,7 @@ if ($PageOptions['PeerPage']['IPModus'] != 'HideIP') {
 
 $Reflector->LoadFlags();
 
+$eventNow = time();
 for ($i=0;$i<$Reflector->PeerCount();$i++) {
          
    echo '
@@ -58,8 +61,8 @@ for ($i=0;$i<$Reflector->PeerCount();$i++) {
         echo '<td>' . SafeOutput($Name) . '</td>';
     }
     echo '
-   <td>'.date("d.m.Y H:i", $Reflector->Peers[$i]->GetLastHeardTime()).'</td>
-   <td>'.FormatSeconds(time()-$Reflector->Peers[$i]->GetConnectTime()).' s</td>
+   <td>'.EventDate($Reflector->Peers[$i]->GetLastHeardTime(), $eventNow).'</td>
+   <td>'.LinkedFor($Reflector->Peers[$i]->GetConnectTime(), $eventNow).'</td>
    <td>'.SafeOutput($Reflector->Peers[$i]->GetProtocol()).'</td>
    <td>'.SafeOutput($Reflector->Peers[$i]->GetLinkedModule()).'</td>';
    if ($PageOptions['PeerPage']['IPModus'] != 'HideIP') {

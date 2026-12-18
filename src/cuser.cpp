@@ -94,6 +94,7 @@ void CXmlStation::WriteXml(std::ostream &out) const
         << "\t<On module>" << module << "</On module>\n"
         << "\t<Via peer>" << viaPeer << "</Via peer>\n";
     WriteXmlTime(out, "LastHeardTime", heard);
+    WriteXmlEpoch(out, "LastHeardTimeEpoch", heard);
     out << "</STATION>\n";
 }
 

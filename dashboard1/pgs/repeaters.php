@@ -1,4 +1,6 @@
 <?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 
 // Initialize filter session variables
 if (!isset($_SESSION['FilterCallSign'])) {
@@ -181,6 +183,7 @@ $StartIndex = ($CurrentPage - 1) * $PerPage;
 $EndIndex = min($StartIndex + $PerPage, $TotalNodes);
 
 // Display nodes for current page
+$eventNow = time();
 for ($idx = $StartIndex; $idx < $EndIndex; $idx++) {
    $i = $FilteredNodes[$idx];
    if ($odd == "#FFFFFF") { $odd = "#F1FAFA"; } else { $odd = "#FFFFFF"; }
@@ -217,8 +220,8 @@ for ($idx = $StartIndex; $idx < $EndIndex; $idx++) {
          }
       }
       echo '</td>
-      <td>'.sanitize_output(date("d.m.Y H:i", $Reflector->Nodes[$i]->GetLastHeardTime())).'</td>
-      <td>'.sanitize_output(FormatSeconds(time()-$Reflector->Nodes[$i]->GetConnectTime())).' s</td>
+      <td>'.sanitize_output(EventDate($Reflector->Nodes[$i]->GetLastHeardTime(), $eventNow)).'</td>
+      <td>'.sanitize_output(LinkedFor($Reflector->Nodes[$i]->GetConnectTime(), $eventNow)).'</td>
       <td>'.sanitize_output($Reflector->Nodes[$i]->GetProtocol()).'</td>
       <td align="center">'.sanitize_output($Reflector->Nodes[$i]->GetLinkedModule()).'</td>';
       if ($PageOptions['RepeatersPage']['IPModus'] != 'HideIP') {

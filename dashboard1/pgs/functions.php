@@ -1,4 +1,6 @@
 <?php
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 
 function sanitize_output($string) {
     if ($string === null) {
@@ -72,69 +74,68 @@ function Debug($message) {
     }
 }
 
+// Epoch fields are authoritative. Only an absent field permits legacy parsing.
+// Field names are fixed by LoadXML, and each search is confined to one row.
+function ReadEventTime($xml, $row, $field) {
+    if (stripos($row, $field.'E') === false) return $xml->GetElement($row, $field);
+
+    $tag = $field.'Epoch';
+    // Count only markup names. A trailing partial Epoch suffix is ambiguous,
+    // so reject it as truncated markup instead of using the legacy time.
+    $markers = preg_match_all('~<\s*/?\s*'.$field.
+        '(?:Epoch(?![a-z0-9_.:-])|(?:E|Ep|Epo|Epoc)(?=\s*(?:<|\z)))~i', $row);
+    if ($markers === 0) return $xml->GetElement($row, $field);
+
+    if ($markers !== 2 ||
+        !preg_match('~<'.$tag.'>(0|[1-9][0-9]{0,11})</'.$tag.'>~', $row, $match)) {
+        return false;
+    }
+    // Reject native integer overflow and values beyond year 9999 (e.g. milliseconds).
+    $seconds = filter_var($match[1], FILTER_VALIDATE_INT);
+    return $seconds !== false && $seconds <= 253402300799 ? $seconds : false;
+}
+
 function ParseTime($Input) {
-    if (empty($Input) || !is_string($Input)) {
+    if (is_int($Input)) return $Input >= 0 && $Input <= 253402300799 ? $Input : false;
+
+    // Legacy XLXD "%A %c" text has no zone. Keep PHP's local interpretation.
+    if (!is_string($Input) || !preg_match(
+        '~\A\s*[a-z]+\s+[a-z]{3}\s+([a-z]{3})\s+([0-9]{1,2})\s+'.
+        '([0-9]{2}):([0-9]{2}):([0-9]{2})\s+([0-9]{4})\s*\z~i', $Input, $parts)) {
         return false;
     }
+    static $months = array('jan'=>1, 'feb'=>2, 'mar'=>3, 'apr'=>4, 'may'=>5, 'jun'=>6,
+                           'jul'=>7, 'aug'=>8, 'sep'=>9, 'oct'=>10, 'nov'=>11, 'dec'=>12);
+    $name = strtolower($parts[1]);
+    if (!isset($months[$name])) return false;
+    $month = $months[$name];
+    $day = (int)$parts[2];
+    $year = (int)$parts[6];
+    if ($year < 1969 || !checkdate($month, $day, $year) ||
+        $parts[3] > 23 || $parts[4] > 59 || $parts[5] > 59) return false;
 
-    $Input = strip_tags($Input);
+    $stamp = mktime((int)$parts[3], (int)$parts[4], (int)$parts[5], $month, $day, $year);
+    return $stamp !== false && $stamp >= 0 ? $stamp : false;
+}
 
-    if (strpos($Input, '<') !== false) {
-        $Input = substr($Input, 0, strpos($Input, '<'));
-    }
+function EventDate($stamp, $now) {
+    return is_int($stamp) && $stamp >= 0 && $stamp <= $now ? date('d.m.Y H:i', $stamp) : '—';
+}
 
-    $tmp = preg_split('/\s+/', trim($Input));
-
-    // Expected format:
-    // Tuesday Tue Nov 17 14:23:22 2015
-    if (count($tmp) < 6) {
-        return false;
-    }
-
-    if (trim($tmp[3]) === '') {
-        unset($tmp[3]);
-        $tmp = array_values($tmp);
-    }
-
-    if (!isset($tmp[2], $tmp[3], $tmp[4], $tmp[5])) {
-        return false;
-    }
-
-    $tmp1 = explode(':', $tmp[4]);
-
-    if (count($tmp1) < 3) {
-        return false;
-    }
-
-    $months = [
-        'jan' => 1, 'feb' => 2, 'mar' => 3,
-        'apr' => 4, 'may' => 5, 'jun' => 6,
-        'jul' => 7, 'aug' => 8, 'sep' => 9,
-        'oct' => 10, 'nov' => 11, 'dec' => 12
-    ];
-
-    $month = $months[strtolower($tmp[2])] ?? 1;
-
-    return @mktime(
-        (int)$tmp1[0],
-        (int)$tmp1[1],
-        (int)$tmp1[2],
-        $month,
-        (int)$tmp[3],
-        (int)$tmp[5]
-    );
+function LinkedFor($start, $now) {
+    if (!is_int($start) || $start < 0 || $start > $now) return '—';
+    return FormatSeconds($now - $start).' s';
 }
 
 function FormatSeconds($seconds) {
-    $seconds = abs((int)$seconds);
-
-    return sprintf(
-        '%d days %02d:%02d:%02d',
-        (int)($seconds / 86400),
-        (int)(($seconds / 3600) % 24),
-        (int)(($seconds / 60) % 60),
-        $seconds % 60
-    );
+    // Keep the historical magnitude for service uptime. LinkedFor checks the sign first.
+    // Split before abs so PHP_INT_MIN never becomes a float.
+    $seconds = (int)$seconds;
+    $days = intdiv($seconds, 86400);
+    $remainder = $seconds % 86400;
+    $seconds = abs($remainder);
+    return sprintf('%d days %02d:%02d:%02d', abs($days),
+                   intdiv($seconds, 3600), intdiv($seconds, 60) % 60, $seconds % 60);
 }
 
 function CreateCode($laenge) {

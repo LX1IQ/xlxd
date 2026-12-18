@@ -84,8 +84,8 @@ class xReflector {
                 $XML->GetElement($tmpNodes[$i], 'IP'), 
                 $XML->GetElement($tmpNodes[$i], 'LinkedModule'), 
                 $XML->GetElement($tmpNodes[$i], 'Protocol'), 
-                $XML->GetElement($tmpNodes[$i], 'ConnectTime'), 
-                $XML->GetElement($tmpNodes[$i], 'LastHeardTime'), 
+                ReadEventTime($XML, $tmpNodes[$i], 'ConnectTime'),
+                ReadEventTime($XML, $tmpNodes[$i], 'LastHeardTime'),
                 CreateCode(16)
             );
             $this->AddNode($Node);
@@ -98,7 +98,7 @@ class xReflector {
                 $XML->GetElement($tmpStations[$i], 'Callsign'), 
                 $XML->GetElement($tmpStations[$i], 'Via node'), 
                 $XML->GetElement($tmpStations[$i], 'Via peer'), 
-                $XML->GetElement($tmpStations[$i], 'LastHeardTime'), 
+                ReadEventTime($XML, $tmpStations[$i], 'LastHeardTime'),
                 $XML->GetElement($tmpStations[$i], 'On module')
             );
             $this->AddStation($Station, false);
@@ -112,8 +112,8 @@ class xReflector {
                 $XML->GetElement($tmpPeers[$i], 'IP'), 
                 $XML->GetElement($tmpPeers[$i], 'LinkedModule'), 
                 $XML->GetElement($tmpPeers[$i], 'Protocol'), 
-                $XML->GetElement($tmpPeers[$i], 'ConnectTime'), 
-                $XML->GetElement($tmpPeers[$i], 'LastHeardTime')
+                ReadEventTime($XML, $tmpPeers[$i], 'ConnectTime'),
+                ReadEventTime($XML, $tmpPeers[$i], 'LastHeardTime')
             );
             $this->AddPeer($Peer, false);
         }

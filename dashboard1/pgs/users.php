@@ -108,6 +108,7 @@ if ($PageOptions['UserPage']['ShowFilter']) {
 
 $Reflector->LoadFlags();
 $odd = "";
+$eventNow = time();
 for ($i=0;$i<$Reflector->StationCount();$i++) {
    $ShowThisStation = true;
    if ($PageOptions['UserPage']['ShowFilter']) {
@@ -128,12 +129,13 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
    }
       
       
-   if ($ShowThisStation) {   
+   if ($ShowThisStation) {
+      $heard = $Reflector->Stations[$i]->GetLastHeardTime();
       if ($odd == "#FFFFFF") { $odd = "#F1FAFA"; } else { $odd = "#FFFFFF"; }
       echo '
       <tr height="30" bgcolor="'.$odd.'" onMouseOver="this.bgColor=\'#FFFFCA\';" onMouseOut="this.bgColor=\''.$odd.'\';">
          <td align="center" valign="middle" width="35">';
-            if ($i==0 && $Reflector->Stations[$i]->GetLastHeardTime() > (time() - 60)) {
+            if ($i==0 && is_int($heard) && $heard <= $eventNow && $heard > $eventNow - 60) {
                echo '<img src="./img/tx.gif" style="margin-top:3px;" height="20"/>';
             }
             else {
@@ -156,7 +158,7 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
                echo ' / '.sanitize_output($Reflector->Stations[$i]->GetPeer());
             }
             echo '</td>
-         <td width="150">'.sanitize_output(@date("d.m.Y H:i", $Reflector->Stations[$i]->GetLastHeardTime())).'</td>
+         <td width="150">'.sanitize_output(EventDate($heard, $eventNow)).'</td>
          <td align="center" width="30">'.sanitize_output($Reflector->Stations[$i]->GetModule()).'</td>
       </tr>';
    }

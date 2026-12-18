@@ -113,6 +113,7 @@ if ($PageOptions['UserPage']['ShowFilter']) {
 <?php
 
 $Reflector->LoadFlags();
+$eventNow = time();
 for ($i=0;$i<$Reflector->StationCount();$i++) {
     $ShowThisStation = true;
     if ($PageOptions['UserPage']['ShowFilter']) {
@@ -133,11 +134,12 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
     }
 
     if ($ShowThisStation) {
+        $heard = $Reflector->Stations[$i]->GetLastHeardTime();
 
         echo '
       <tr class="table-center">
        <td>';
-        if ($i == 0 && $Reflector->Stations[$i]->GetLastHeardTime() > (time() - 60)) {
+        if ($i == 0 && is_int($heard) && $heard <= $eventNow && $heard > $eventNow - 60) {
             echo '<img src="./img/tx.gif" style="margin-top:3px;" height="20"/>';
         } else {
             echo($i + 1);
@@ -160,7 +162,7 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
             echo ' / ' . SafeOutput($Reflector->Stations[$i]->GetPeer());
         }
         echo '</td>
-   <td>' . @date("d.m.Y H:i", $Reflector->Stations[$i]->GetLastHeardTime()) . '</td>
+   <td>' . EventDate($heard, $eventNow) . '</td>
    <td>' . SafeOutput($Reflector->Stations[$i]->GetModule()) . '</td>
  </tr>';
     }
