@@ -63,7 +63,7 @@ for ($i=0;$i<$Reflector->PeerCount();$i++) {
    <td>'.sanitize_output($Name).'</td>';
    }
    echo '
-   <td>'.sanitize_output(EventDate($Reflector->Peers[$i]->GetLastHeardTime(), $eventNow)).'</td>
+   ' . LastHeardCell($Reflector->Peers[$i]->GetLastHeardTime(), $eventNow) . '
    <td>'.sanitize_output(LinkedFor($Reflector->Peers[$i]->GetConnectTime(), $eventNow)).'</td>
    <td align="center">'.sanitize_output($Reflector->Peers[$i]->GetProtocol()).'</td>
    <td align="center">'.sanitize_output($Reflector->Peers[$i]->GetLinkedModule()).'</td>';

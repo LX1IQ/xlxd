@@ -162,7 +162,7 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
             echo ' / ' . SafeOutput($Reflector->Stations[$i]->GetPeer());
         }
         echo '</td>
-   <td>' . EventDate($heard, $eventNow) . '</td>
+   ' . LastHeardCell($heard, $eventNow) . '
    <td>' . SafeOutput($Reflector->Stations[$i]->GetModule()) . '</td>
  </tr>';
     }

@@ -61,7 +61,7 @@ for ($i=0;$i<$Reflector->PeerCount();$i++) {
         echo '<td>' . SafeOutput($Name) . '</td>';
     }
     echo '
-   <td>'.EventDate($Reflector->Peers[$i]->GetLastHeardTime(), $eventNow).'</td>
+   ' . LastHeardCell($Reflector->Peers[$i]->GetLastHeardTime(), $eventNow) . '
    <td>'.LinkedFor($Reflector->Peers[$i]->GetConnectTime(), $eventNow).'</td>
    <td>'.SafeOutput($Reflector->Peers[$i]->GetProtocol()).'</td>
    <td>'.SafeOutput($Reflector->Peers[$i]->GetLinkedModule()).'</td>';

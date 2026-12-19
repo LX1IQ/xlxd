@@ -56,7 +56,7 @@ for ($i=0;$i<$Reflector->NodeCount();$i++) {
       }
    }
    echo '</td>
-   <td>'.EventDate($Reflector->Nodes[$i]->GetLastHeardTime(), $eventNow).'</td>
+   ' . LastHeardCell($Reflector->Nodes[$i]->GetLastHeardTime(), $eventNow) . '
    <td>'.LinkedFor($Reflector->Nodes[$i]->GetConnectTime(), $eventNow).'</td>
    <td>'.SafeOutput($Reflector->Nodes[$i]->GetProtocol()).'</td>
    <td>'.SafeOutput($Reflector->Nodes[$i]->GetLinkedModule()).'</td>';

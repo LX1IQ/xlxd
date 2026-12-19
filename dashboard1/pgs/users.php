@@ -158,7 +158,7 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
                echo ' / '.sanitize_output($Reflector->Stations[$i]->GetPeer());
             }
             echo '</td>
-         <td width="150">'.sanitize_output(EventDate($heard, $eventNow)).'</td>
+         ' . LastHeardCell($heard, $eventNow, true) . '
          <td align="center" width="30">'.sanitize_output($Reflector->Stations[$i]->GetModule()).'</td>
       </tr>';
    }

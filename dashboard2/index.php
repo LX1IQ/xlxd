@@ -478,6 +478,55 @@ if ($CallingHome['Active']) {
     });
 })();
 </script>
+<?php
+// Keep the epoch for sorting and browser display. Never parse formatted dates.
+function LastHeardCell($stamp, $now) {
+    if (!is_int($stamp) || $stamp < 0 || $stamp > $now) return '<td>—</td>';
+    return '<td data-event-time="'.$stamp.'" data-order="'.$stamp.'">'.gmdate('d.m.Y H:i', $stamp).'</td>';
+}
+?>
+<script>
+function displayEventTimes() {
+    var box = document.getElementById('event-zone');
+    if (!box) return;
+    var menu = box.querySelector('select');
+    var key = 'xlx.time.' + location.pathname.replace(/index[.]php$/, '');
+    var mode = box.getAttribute('data-default');
+    if (menu) {
+        try {
+            var saved = localStorage.getItem(key);
+            if (saved === 'UTC' || saved === 'LOCAL') mode = saved;
+        } catch (ignore) {}
+        menu.value = mode;
+        menu.hidden = false;
+        menu.onchange = function () {
+            try { localStorage.setItem(key, menu.value); } catch (ignore) {}
+            render(menu.value);
+        };
+    }
+
+    function pad(n) { return n < 10 ? '0' + n : String(n); }
+    function render(choice) {
+        var local = choice === 'LOCAL';
+        var zone = 'UTC';
+        if (local) {
+            zone = 'Local Time';
+            try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || zone; } catch (ignore) {}
+        }
+        box.querySelector('span').textContent = menu && !local ? '' : zone;
+        var cells = document.querySelectorAll('td[data-event-time]');
+        for (var i = 0; i < cells.length; i++) {
+            var cell = cells[i];
+            var d = new Date(Number(cell.getAttribute('data-event-time')) * 1000);
+            cell.textContent = local
+                ? pad(d.getDate()) + '.' + pad(d.getMonth()+1) + '.' + d.getFullYear() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
+                : pad(d.getUTCDate()) + '.' + pad(d.getUTCMonth()+1) + '.' + d.getUTCFullYear() + ' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
+        }
+    }
+    render(mode);
+}
+document.addEventListener('DOMContentLoaded', displayEventTimes);
+</script>
 </head>
 <body>
 <?php if (file_exists("./tracking.php")) {
@@ -536,6 +585,17 @@ if ($CallingHome['Active']) {
             </ul>
         </div>
         <div class="col-sm-9 col-sm-offset-3 col-md-10 col-md-offset-2 main">
+<?php if (in_array($_GET['show'] ?? '', ['', 'users', 'repeaters', 'peers'], true)) { ?>
+<div id="event-zone" class="text-right small" style="margin-bottom:5px" data-default="<?php echo ($PageOptions['DefaultTimeDisplay'] ?? 'UTC') === 'LOCAL' ? 'LOCAL' : 'UTC'; ?>">
+    Last heard: <span>UTC</span>
+    <?php if ($PageOptions['TimeDisplayToggle'] ?? true) { ?>
+    <select hidden class="form-control input-sm" style="display:inline-block;width:auto" aria-label="Last heard time zone">
+        <option value="UTC">UTC</option>
+        <option value="LOCAL">Local Time</option>
+    </select>
+    <?php } ?>
+</div>
+<?php } ?>
 
             <?php
             if ($CallingHome['Active']) {

@@ -220,7 +220,7 @@ for ($idx = $StartIndex; $idx < $EndIndex; $idx++) {
          }
       }
       echo '</td>
-      <td>'.sanitize_output(EventDate($Reflector->Nodes[$i]->GetLastHeardTime(), $eventNow)).'</td>
+      ' . LastHeardCell($Reflector->Nodes[$i]->GetLastHeardTime(), $eventNow) . '
       <td>'.sanitize_output(LinkedFor($Reflector->Nodes[$i]->GetConnectTime(), $eventNow)).'</td>
       <td>'.sanitize_output($Reflector->Nodes[$i]->GetProtocol()).'</td>
       <td align="center">'.sanitize_output($Reflector->Nodes[$i]->GetLinkedModule()).'</td>';
