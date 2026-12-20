@@ -33,6 +33,8 @@ for ($i = 1; $i <= 26; $i++) {
    $module = chr(ord('A')+($i-1));
    if ($i > $NumberOfModules && $module !== $EchoModule) continue;
 
+   $userCount = count($ModuleUsers[$module] ?? array());
+
    $isParrot = ($module === $EchoModule);
    if ($odd == "#FFFFFF") { $odd = "#F1FAFA"; } else { $odd = "#FFFFFF"; }
 
@@ -40,7 +42,7 @@ for ($i = 1; $i <= 26; $i++) {
  <tr height="30" bgcolor="'.$odd.'" onMouseOver="this.bgColor=\'#FFFFCA\';" onMouseOut="this.bgColor=\''.$odd.'\';">
    <td align="center">'. sanitize_output($module) .'</td>
    <td align="center">'. sanitize_output(empty($PageOptions['ModuleNames'][$module]) ? '-' : $PageOptions['ModuleNames'][$module]) . $Reflector->GetEchoIndicator($module) .'</td>
-   <td align="center">'. count($Reflector->GetNodesInModulesByID($module)) .'</td>
+   <td align="center">'. $userCount .'</td>
    <td align="center">'. sanitize_output('REF' . $ReflectorNumber . $module . 'L') .'</td>
    <td align="center">'. sanitize_output(is_numeric($ReflectorNumber) ? '*' . sprintf('%01d',$ReflectorNumber) . (($i<=4)?$module:sprintf('%02d',$i)) : '-') .'</td>
    <td align="center">'. sanitize_output('XRF' . $ReflectorNumber . $module . 'L') .'</td>

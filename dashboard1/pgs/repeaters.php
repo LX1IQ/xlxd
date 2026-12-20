@@ -147,7 +147,7 @@ $Reflector->LoadFlags();
 
 // First pass: build filtered list
 $FilteredNodes = array();
-for ($i=0;$i<$Reflector->NodeCount();$i++) {
+foreach ($VisibleNodes as $i) {
    $ShowThisStation = true;
    if ($PageOptions['UserPage']['ShowFilter']) {
       $CS = true;

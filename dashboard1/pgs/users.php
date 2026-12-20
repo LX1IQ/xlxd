@@ -109,7 +109,10 @@ if ($PageOptions['UserPage']['ShowFilter']) {
 $Reflector->LoadFlags();
 $odd = "";
 $eventNow = time();
+$position = -1;
 for ($i=0;$i<$Reflector->StationCount();$i++) {
+   if (DashboardCallsignHidden($Reflector->Stations[$i]->GetCallsignOnly())) continue;
+   ++$position;
    $ShowThisStation = true;
    if ($PageOptions['UserPage']['ShowFilter']) {
       $CS = true;
@@ -139,7 +142,7 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
                echo '<img src="./img/tx.gif" style="margin-top:3px;" height="20"/>';
             }
             else {
-               echo ($i+1);
+               echo ($position + 1);
             }
          
          echo '</td>
@@ -153,7 +156,7 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
          <td width="75"><a href="https://www.qrz.com/db/'.sanitize_attribute($Reflector->Stations[$i]->GetCallsignOnly()).'" class="pl" target="_blank">'.sanitize_output($Reflector->Stations[$i]->GetCallsignOnly()).'</a></td>
          <td width="60">'.sanitize_output($Reflector->Stations[$i]->GetSuffix()).'</td>
          <td width="50" align="center"><a href="http://www.aprs.fi/'.sanitize_attribute($Reflector->Stations[$i]->GetCallsignOnly()).'" class="pl" target="_blank"><img src="./img/sat.png" /></a></td>
-         <td width="150">'.sanitize_output($Reflector->Stations[$i]->GetVia());
+         <td width="150">'.sanitize_output(DashboardCallsignHidden($Reflector->Stations[$i]->GetVia()) ? '—' : $Reflector->Stations[$i]->GetVia());
             if ($Reflector->Stations[$i]->GetPeer() != $Reflector->GetReflectorName()) {
                echo ' / '.sanitize_output($Reflector->Stations[$i]->GetPeer());
             }
@@ -162,7 +165,7 @@ for ($i=0;$i<$Reflector->StationCount();$i++) {
          <td align="center" width="30">'.sanitize_output($Reflector->Stations[$i]->GetModule()).'</td>
       </tr>';
    }
-   if ($i == $PageOptions['LastHeardPage']['LimitTo']) { $i = $Reflector->StationCount()+1; }
+   if ($position == $PageOptions['LastHeardPage']['LimitTo']) break;
 }
 
 ?> 
@@ -183,6 +186,9 @@ $Modules = $Reflector->GetModules();
 $EchoModule = $Reflector->GetEchoModule();
 if ($EchoModule !== null && !in_array($EchoModule, $Modules, true)) {
    $Modules[] = $EchoModule;
+}
+if (!empty($PageOptions['HideEmptyModules'])) {
+   $Modules = array_values(array_intersect($Modules, array_keys($ModuleUsers)));
 }
 sort($Modules, SORT_STRING);
 echo '
@@ -207,7 +213,7 @@ $GlobalPositions = array();
 
 for ($i=0;$i<count($Modules);$i++) {
 
-   $Users = $Reflector->GetNodesInModulesByID($Modules[$i]);
+   $Users = $ModuleUsers[$Modules[$i]] ?? array();
    echo '
    <td valign="top" style="border:0px;padding:0px;">
    

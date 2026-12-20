@@ -22,11 +22,11 @@ if ($PageOptions['RepeatersPage']['IPModus'] != 'HideIP') {
 $Reflector->LoadFlags();
 
 $eventNow = time();
-for ($i=0;$i<$Reflector->NodeCount();$i++) {
+foreach ($VisibleNodes as $position => $i) {
          
    echo '
   <tr class="table-center">
-   <td>'.($i+1).'</td>
+   <td>'.($position+1).'</td>
    <td>';
    list ($Flag, $Name) = $Reflector->GetFlag($Reflector->Nodes[$i]->GetCallSign());
    if (file_exists("./img/flags/".$Flag.".png")) {
@@ -76,7 +76,7 @@ for ($i=0;$i<$Reflector->NodeCount();$i++) {
    }
    echo '
  </tr>';
-   if ($i == $PageOptions['RepeatersPage']['LimitTo']) { $i = $Reflector->NodeCount()+1; }
+   if ($position == $PageOptions['RepeatersPage']['LimitTo']) break;
 }
 
 ?> 

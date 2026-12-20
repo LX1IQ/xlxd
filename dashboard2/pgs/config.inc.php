@@ -21,6 +21,11 @@ $PageOptions['ContactEmail']                         = 'your_email';		    // Sup
 
 $PageOptions['DashboardVersion']                     = '2.3.12';       			// Dashboard Version
 
+// Display only. Match base callsigns ignoring case, e.g. array('LX1ABC', 'VIEWER*').
+// A final * matches a prefix. Hide empty modules only in the Users / Modules overview.
+$PageOptions['HiddenCallsigns'] = array();
+$PageOptions['HideEmptyModules'] = false;
+
 // Last heard defaults to UTC. SERVER uses the dashboard host's system zone.
 // LOCAL uses the visitor's browser. Both apply DST at the event timestamp.
 // If the server zone cannot be identified, SERVER shows a labelled UTC fallback.

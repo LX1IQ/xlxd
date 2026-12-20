@@ -492,6 +492,33 @@ else {
 </script>
 <?php } ?>
 <?php
+function DashboardCallsignHidden($callsign) {
+    global $PageOptions;
+    if (empty($PageOptions['HiddenCallsigns']) || !is_array($PageOptions['HiddenCallsigns'])) return false;
+    $callsign = explode(' ', trim($callsign), 2)[0];
+    foreach ($PageOptions['HiddenCallsigns'] as $pattern) {
+        if (!is_string($pattern)) continue;
+        $pattern = trim($pattern);
+        if ($pattern === '') continue;
+        if (substr($pattern, -1) === '*') {
+            if ($pattern === '*' || stripos($callsign, substr($pattern, 0, -1)) === 0) return true;
+        } elseif (strcasecmp($callsign, $pattern) === 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Keep the original node indices and module order without changing reflector data.
+$VisibleNodes = array();
+$ModuleUsers = array();
+foreach ($Reflector->Nodes as $nodeIndex => $node) {
+    if (DashboardCallsignHidden($node->GetCallsign())) continue;
+    $VisibleNodes[] = $nodeIndex;
+    $module = $node->GetLinkedModule();
+    if ($module !== '') $ModuleUsers[$module][] = $node->GetRandomID();
+}
+
 // PHP's date.timezone may be UTC even when the host uses a different zone.
 // Resolve once per page. Never change the timezone used by legacy XML parsing.
 function LastHeardServerZone() {
@@ -586,7 +613,7 @@ document.addEventListener('DOMContentLoaded', displayEventTimes);
          <table border="0">
             <tr>
                <td><a href="./index.php" class="menulink<?php if ($_GET['show'] == '') { echo 'active'; } ?>">Users / Modules</a></td>
-<td><a href="./index.php?show=repeaters" class="menulink<?php if ($_GET['show'] == 'repeaters') { echo 'active'; } ?>">Repeaters / Nodes (<?php echo intval($Reflector->NodeCount()); ?>)</a></td>
+<td><a href="./index.php?show=repeaters" class="menulink<?php if ($_GET['show'] == 'repeaters') { echo 'active'; } ?>">Repeaters / Nodes (<?php echo count($VisibleNodes); ?>)</a></td>
 <td><a href="./index.php?show=peers" class="menulink<?php if ($_GET['show'] == 'peers') { echo 'active'; } ?>">Peers (<?php echo intval($Reflector->PeerCount()); ?>)</a></td>
                <?php
 
