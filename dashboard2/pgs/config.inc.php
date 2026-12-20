@@ -21,12 +21,14 @@ $PageOptions['ContactEmail']                         = 'your_email';		    // Sup
 
 $PageOptions['DashboardVersion']                     = '2.3.12';       			// Dashboard Version
 
-// Last heard timestamps default to UTC. LOCAL uses the browser time zone and DST.
+// Last heard defaults to UTC. SERVER uses the dashboard host's system zone.
+// LOCAL uses the visitor's browser. Both apply DST at the event timestamp.
+// If the server zone cannot be identified, SERVER shows a labelled UTC fallback.
 // With TimeDisplayToggle enabled, the visitor's choice overrides DefaultTimeDisplay.
-// The browser saves UTC or LOCAL in localStorage per dashboard path across refreshes
+// The browser saves UTC, SERVER or LOCAL in localStorage per dashboard path across refreshes
 // and visits. Disabling the toggle ignores the saved choice without deleting it.
 // If storage is unavailable, the configured default applies on the next refresh.
-$PageOptions['DefaultTimeDisplay']                   = 'UTC';       // UTC or LOCAL (visitor's browser)
+$PageOptions['DefaultTimeDisplay']                   = 'UTC';       // UTC, SERVER or LOCAL
 $PageOptions['TimeDisplayToggle']                    = true;        // Allow visitors to choose their time display
 $PageOptions['PageRefreshActive']                    = true;          			// Activate automatic refresh
 $PageOptions['PageRefreshDelay']                     = '10000';       			// Page refresh time in miliseconds

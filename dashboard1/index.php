@@ -492,11 +492,39 @@ else {
 </script>
 <?php } ?>
 <?php
+// PHP's date.timezone may be UTC even when the host uses a different zone.
+// Resolve once per page. Never change the timezone used by legacy XML parsing.
+function LastHeardServerZone() {
+    $link = @readlink('/etc/localtime');
+    if ($link && preg_match('~(?:^|/)zoneinfo/(?:posix/|right/)?(.+)$~D', $link, $match)) {
+        $name = $match[1];
+    } else {
+        // For copied zone files, reject stale timezone names.
+        $name = trim((string)@file_get_contents('/etc/timezone', false, null, 0, 128));
+        if ($name === '') $name = ltrim((string)getenv('TZ', true), ':');
+        if (!preg_match('~^[A-Za-z0-9_+/-]+$~D', $name)) return null;
+        $rules = @file_get_contents('/etc/localtime');
+        if ($rules !== false && $rules !== @file_get_contents('/usr/share/zoneinfo/'.$name)) return null;
+    }
+    try {
+        $zone = new DateTimeZone($name);
+        return $zone->getLocation() !== false ? $zone : null;
+    } catch (Exception $e) {
+        return null;
+    }
+}
+
 // Keep the epoch for sorting and browser display. Never parse formatted dates.
 function LastHeardCell($stamp, $now, $userColumn = false) {
     $td = $userColumn ? '<td width="150"' : '<td';
     if (!is_int($stamp) || $stamp < 0 || $stamp > $now) return $td.'>—</td>';
-    return $td.' data-event-time="'.$stamp.'" data-order="'.$stamp.'">'.gmdate('d.m.Y H:i', $stamp).'</td>';
+    global $eventServerZone, $eventDefault;
+    $server = $eventServerZone
+        ? (new DateTimeImmutable('@'.$stamp))->setTimezone($eventServerZone)->format('d.m.Y H:i')
+        : null;
+    $text = $eventDefault === 'SERVER' && $server ? $server : gmdate('d.m.Y H:i', $stamp);
+    return $td.' data-event-time="'.$stamp.'" data-order="'.$stamp.'"'.
+        ($server ? ' data-server-time="'.$server.'"' : '').'>'.$text.'</td>';
 }
 ?>
 <script>
@@ -509,7 +537,7 @@ function displayEventTimes() {
     if (menu) {
         try {
             var saved = localStorage.getItem(key);
-            if (saved === 'UTC' || saved === 'LOCAL') mode = saved;
+            if (saved === 'UTC' || saved === 'SERVER' || saved === 'LOCAL') mode = saved;
         } catch (ignore) {}
         menu.value = mode;
         menu.hidden = false;
@@ -523,14 +551,21 @@ function displayEventTimes() {
     function render(choice) {
         var local = choice === 'LOCAL';
         var zone = 'UTC';
-        if (local) {
+        if (choice === 'SERVER') {
+            var name = box.getAttribute('data-server-zone');
+            zone = name ? (menu ? name : 'Server Time (' + name + ')') : 'Server time unavailable (UTC)';
+        } else if (local) {
             zone = 'Local Time';
             try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || zone; } catch (ignore) {}
         }
-        box.querySelector('span').textContent = menu && !local ? '' : zone;
+        box.querySelector('span').textContent = menu && choice === 'UTC' ? '' : zone;
         var cells = document.querySelectorAll('td[data-event-time]');
         for (var i = 0; i < cells.length; i++) {
             var cell = cells[i];
+            if (choice === 'SERVER' && cell.hasAttribute('data-server-time')) {
+                cell.textContent = cell.getAttribute('data-server-time');
+                continue;
+            }
             var d = new Date(Number(cell.getAttribute('data-event-time')) * 1000);
             cell.textContent = local
                 ? pad(d.getDate()) + '.' + pad(d.getMonth()+1) + '.' + d.getFullYear() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
@@ -603,12 +638,19 @@ document.addEventListener('DOMContentLoaded', displayEventTimes);
       </div>
    </div>
    <div id="content" align="center">
-<?php if (in_array($_GET['show'] ?? '', ['', 'users', 'repeaters', 'peers'], true)) { ?>
-<div id="event-zone" style="font-size:16px;margin-bottom:5px" data-default="<?php echo ($PageOptions['DefaultTimeDisplay'] ?? 'UTC') === 'LOCAL' ? 'LOCAL' : 'UTC'; ?>">
-    Last heard: <span>UTC</span>
-    <?php if ($PageOptions['TimeDisplayToggle'] ?? true) { ?>
+<?php if (in_array($_GET['show'] ?? '', ['', 'users', 'repeaters', 'peers'], true)) {
+$eventDefault = $PageOptions['DefaultTimeDisplay'] ?? 'UTC';
+if (!in_array($eventDefault, ['UTC', 'SERVER', 'LOCAL'], true)) $eventDefault = 'UTC';
+$eventToggle = $PageOptions['TimeDisplayToggle'] ?? true;
+$eventServerZone = ($eventToggle || $eventDefault === 'SERVER') ? LastHeardServerZone() : null;
+$eventZoneName = $eventServerZone ? htmlspecialchars($eventServerZone->getName(), ENT_QUOTES, 'UTF-8') : '';
+?>
+<div id="event-zone" style="font-size:16px;margin-bottom:5px" data-default="<?php echo $eventDefault; ?>" data-server-zone="<?php echo $eventZoneName; ?>">
+    Last heard: <span><?php echo $eventDefault === 'SERVER' && $eventZoneName ? 'Server Time ('.$eventZoneName.')' : 'UTC'; ?></span>
+    <?php if ($eventToggle) { ?>
     <select hidden style="font:inherit;font-size:14px" aria-label="Last heard time zone">
         <option value="UTC">UTC</option>
+        <option value="SERVER">Server Time</option>
         <option value="LOCAL">Local Time</option>
     </select>
     <?php } ?>
