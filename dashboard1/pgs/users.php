@@ -189,6 +189,18 @@ if ($EchoModule !== null && !in_array($EchoModule, $Modules, true)) {
 }
 if (!empty($PageOptions['HideEmptyModules'])) {
    $Modules = array_values(array_intersect($Modules, array_keys($ModuleUsers)));
+   $AlwaysVisibleModules = $PageOptions['AlwaysVisibleModules'] ?? array();
+   if (is_array($AlwaysVisibleModules)) {
+      // The XML reports occupied modules and Parrot, not the enabled module count.
+      $ModuleCount = isset($PageOptions['NumberOfModules']) ? min(max((int)$PageOptions['NumberOfModules'], 0), 26) : 26;
+      foreach ($AlwaysVisibleModules as $module) {
+         if (!is_string($module)) continue;
+         $module = strtoupper(trim($module));
+         if (!preg_match('/^[A-Z]$/D', $module)) continue;
+         if ($module !== $EchoModule && ord($module) - ord('A') >= $ModuleCount) continue;
+         if (!in_array($module, $Modules, true)) $Modules[] = $module;
+      }
+   }
 }
 sort($Modules, SORT_STRING);
 echo '

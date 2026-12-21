@@ -20,12 +20,18 @@ $VNStat      = array();
 
 $PageOptions['ContactEmail']                         = 'your_email';	// Support E-Mail address
 
-$PageOptions['DashboardVersion']                     = '2.4.8';		// Dashboard Version
+$PageOptions['DashboardVersion']                     = '2.4.9';		// Dashboard Version
 
 // Display only. Match base callsigns ignoring case, e.g. array('LX1ABC', 'VIEWER*').
 // A final * matches a prefix. Hide empty modules only in the Users / Modules overview.
 $PageOptions['HiddenCallsigns'] = array();
 $PageOptions['HideEmptyModules'] = false;
+// Keep selected empty modules in the Users / Modules overview, e.g. array('X', 'Z').
+// Choose enabled module letters only. The reported Parrot module may be outside NumberOfModules.
+$PageOptions['AlwaysVisibleModules'] = array();
+// Allow visitors to select Filtered or All Nodes on Repeaters / Nodes only.
+// All Nodes shows callsigns hidden by HiddenCallsigns; existing IP display rules remain in force.
+$PageOptions['NodeVisibilityToggle'] = false;
 
 // Last heard defaults to UTC. SERVER uses the dashboard host's system zone.
 // LOCAL uses the visitor's browser. Both apply DST at the event timestamp.

@@ -125,6 +125,22 @@ if (!in_array($_GET['show'], $allowed_shows, true)) {
     $_GET['show'] = '';
 }
 
+// Keep the node display preference local to this dashboard's existing PHP session.
+$NodeVisibilityEnabled = !empty($PageOptions['NodeVisibilityToggle']);
+$NodeVisibilitySessionKey = 'DashboardNodeVisibility:' . __DIR__;
+$NodeVisibilityPage = $_GET['show'] === 'repeaters';
+if (!$NodeVisibilityEnabled) {
+    unset($_SESSION[$NodeVisibilitySessionKey]);
+} elseif ($NodeVisibilityPage && isset($_POST['dashboard_node_visibility']) &&
+          in_array($_POST['dashboard_node_visibility'], array('filtered', 'all'), true)) {
+    $_SESSION[$NodeVisibilitySessionKey] = $_POST['dashboard_node_visibility'];
+    // Avoid replaying preference submissions on refresh and start at page one.
+    header('Location: ./index.php?show=repeaters', true, 303);
+    exit;
+}
+$NodeViewAll = $NodeVisibilityEnabled && $NodeVisibilityPage &&
+               ($_SESSION[$NodeVisibilitySessionKey] ?? 'filtered') === 'all';
+
 $Reflector = new xReflector();
 $Reflector->SetFlagFile("./pgs/country.csv");
 $Reflector->SetPIDFile($Service['PIDFile']);
@@ -417,7 +433,7 @@ if ($CallingHome['Active']) {
 
     function bindFilters() {
         // Replace the legacy inline blur timers on repeaters and journal pages too.
-        var fields = document.querySelectorAll("input.FilterField, input[name=txtPeerCallsignFilter]");
+        var fields = document.querySelectorAll("input.FilterField, input[name=txtPeerCallsignFilter], select[name=dashboard_node_visibility]");
         editing = false;
         for (var i = 0; i < fields.length; i++) {
             fields[i].onfocus = pageDelay ? focusFilter : null;
@@ -505,6 +521,8 @@ foreach ($Reflector->Nodes as $nodeIndex => $node) {
     $module = $node->GetLinkedModule();
     if ($module !== '') $ModuleUsers[$module][] = $node->GetRandomID();
 }
+// All Nodes changes the Repeaters / Nodes presentation only, never module membership or Last Heard.
+$NodeListIndices = $NodeViewAll ? array_keys($Reflector->Nodes) : $VisibleNodes;
 
 // PHP's date.timezone may be UTC even when the host uses a different zone.
 // Resolve once per page. Never change the timezone used by legacy XML parsing.
@@ -624,7 +642,7 @@ document.addEventListener('DOMContentLoaded', displayEventTimes);
                 <li<?php echo (($_GET['show'] == "users") || ($_GET['show'] == "")) ? ' class="active"' : ''; ?>><a
                             href="./index.php">Users / Modules</a></li>
                 <li<?php echo ($_GET['show'] == "repeaters") ? ' class="active"' : ''; ?>><a
-                            href="./index.php?show=repeaters">Repeaters / Nodes (<?php echo count($VisibleNodes); ?>
+                            href="./index.php?show=repeaters">Repeaters / Nodes (<?php echo count($NodeListIndices); ?>
                         )</a></li>
                 <li<?php echo ($_GET['show'] == "peers") ? ' class="active"' : ''; ?>><a href="./index.php?show=peers">Peers
                         (<?php echo $Reflector->PeerCount(); ?>)</a></li>
@@ -664,6 +682,15 @@ $eventZoneName = $eventServerZone ? htmlspecialchars($eventServerZone->getName()
     </select>
     <?php } ?>
 </div>
+<?php } ?>
+<?php if ($NodeVisibilityEnabled && $NodeVisibilityPage) { ?>
+<form method="post" action="./index.php?show=repeaters" class="text-right small" style="margin-bottom:5px">
+    <label>Nodes: <select name="dashboard_node_visibility" class="form-control input-sm" style="display:inline-block;width:auto" onchange="this.form.submit()">
+        <option value="filtered"<?php if (!$NodeViewAll) echo ' selected'; ?>>Filtered</option>
+        <option value="all"<?php if ($NodeViewAll) echo ' selected'; ?>>All Nodes</option>
+    </select></label>
+    <noscript><button type="submit">Apply</button></noscript>
+</form>
 <?php } ?>
 
             <?php

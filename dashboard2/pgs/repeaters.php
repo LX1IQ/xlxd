@@ -22,7 +22,7 @@ if ($PageOptions['RepeatersPage']['IPModus'] != 'HideIP') {
 $Reflector->LoadFlags();
 
 $eventNow = time();
-foreach ($VisibleNodes as $position => $i) {
+foreach ($NodeListIndices as $position => $i) {
          
    echo '
   <tr class="table-center">
