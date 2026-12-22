@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -99,7 +98,7 @@ void CDcsProtocol::RxTask(void)
             for ( int i = 0; i < NB_OF_MODULES && !echoDetected; i++ )
             {
                 std::lock_guard<std::mutex> lock(m_StreamsCache[i].m_Mutex);
-                if ( m_StreamsCache[i].m_bHasOwner &&
+                if ( m_StreamsCache[i].m_Owner >= CDcsStreamCacheItem::Live &&
                      m_StreamsCache[i].m_uiOutboundStreamId != 0 &&
                      m_StreamsCache[i].m_uiOutboundStreamId == incomingSid &&
                      !(m_StreamsCache[i].m_OwnerIp == Ip) )
@@ -110,6 +109,17 @@ void CDcsProtocol::RxTask(void)
 
             if ( echoDetected )
             {
+                delete Header;
+                delete Frame;
+            }
+            else if ( !SelectLinkedModule(Header, Ip, PROTOCOL_DCS) )
+            {
+                // every DCS packet carries a header, so report once per superframe
+                if ( Frame->GetDstarPacketId() == 0 )
+                {
+                    std::cout << "DCS: " << Header->GetMyCallsign() << " at " << Ip
+                              << " refused - several links and no clear module" << std::endl;
+                }
                 delete Header;
                 delete Frame;
             }
@@ -145,24 +155,34 @@ void CDcsProtocol::RxTask(void)
 
                 if ( !dropPacket )
                 {
-                    // capture DCS text field (bytes 62-99) for outgoing packet reconstruction
-                    if ( Buffer.size() >= 100 )
+                    // IsValidDvPacket already checked the 100-byte minimum.
+                    // Clients serializes both ordinary and promoted Open, the
+                    // only writers of the immutable opening stamp. Never read
+                    // the mutable slot owner here or nest another slot lock.
+                    CClients *clients = g_Reflector.GetClients();
+                    CClient *client = clients->FindClient(Ip, PROTOCOL_DCS, Header->GetRpt2Module());
+                    if ( client && client->IsAMaster() )
                     {
-                        CClients *clients = g_Reflector.GetClients();
-                        CClient *client = clients->FindClient(Ip, PROTOCOL_DCS);
-                        if ( client != NULL )
+                        const char module = client->GetReflectorModule();
+                        CPacketStream *slot = g_Reflector.GetStream(module);
+                        if ( slot )
                         {
-                            int iModId = g_Reflector.GetModuleIndex(client->GetReflectorModule());
-                            if ( iModId >= 0 && iModId < NB_OF_MODULES &&
-                                !g_Reflector.IsEchoModule(client->GetReflectorModule()) )
+                            const auto &opening = slot->GetDvHeader().GetOrigin();
+                            auto &cache = m_StreamsCache[module - 'A'];
+                            std::lock_guard<std::mutex> lock(cache.m_Mutex);
+                            // Private Echo headers never feed the shared egress tail.
+                            if ( !g_Reflector.IsEchoModule(module) &&
+                                 opening.streamId == incomingSid && opening.generation &&
+                                 opening.generation == cache.m_dvHeader.GetOrigin().generation &&
+                                 opening.endpoint.sin_addr.s_addr == Ip.GetAddr() &&
+                                 opening.endpoint.sin_port == Ip.GetPort() )
                             {
-                                std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-                                ::memcpy(m_StreamsCache[iModId].m_uiDcsTail, Buffer.data() + 58, 42);
-                                m_StreamsCache[iModId].m_bHasDcsTail = true;
+                                ::memcpy(cache.m_uiDcsTail, Buffer.data() + 58, 42);
+                                cache.m_bHasDcsTail = true;
                             }
                         }
-                        g_Reflector.ReleaseClients();
                     }
+                    g_Reflector.ReleaseClients();
 
                     OnDvHeaderPacketIn(Header, Ip);
 
@@ -518,8 +538,8 @@ bool CDcsProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     }
 
     // find the stream (match on both StreamId and IP to avoid false matches)
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         CCallsign via(Header->GetRpt1Callsign());
@@ -528,32 +548,11 @@ bool CDcsProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
 
         // find this client
         CClients *clients = g_Reflector.GetClients();
-        CClient *client = clients->FindClient(Ip, PROTOCOL_DCS);
-
-        // If not found, check if this is from a connected DCS peer
-        if ( client == NULL )
-        {
-            // Look for a peer client with matching IP:port
-            // Peers always send from their well-known server port
-            int index = -1;
-            CClient *testClient = NULL;
-            while ( (testClient = clients->FindNextClient(PROTOCOL_DCS, &index)) != NULL )
-            {
-                if ( testClient->IsPeer() && (testClient->GetIp() == Ip) )
-                {
-                    client = testClient;
-                    break;
-                }
-            }
-        }
+        // RxTask selected the module. The link may have expired since then.
+        CClient *client = clients->FindClient(Ip, PROTOCOL_DCS, Header->GetRpt2Module());
 
         if ( client != NULL )
         {
-            // Always use the client's connected module for stream routing
-            // The packet header may contain the remote side's module info,
-            // but we route based on which module the client connected to
-            Header->SetRpt2Module(client->GetReflectorModule());
-
             // get client callsign
             via = client->GetCallsign();
             // save header callsigns before OpenStream — OpenStream transfers
@@ -561,14 +560,15 @@ bool CDcsProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
             myCallsign = Header->GetMyCallsign();
             rpt2Callsign = Header->GetRpt2Callsign();
             // and try to open the stream
-            if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+            stream = g_Reflector.OpenStream(Header, client);
+            if ( stream )
             {
                 // keep the handle — Header ownership transferred to stream
                 m_Streams.push_back(stream);
                 newstream = true;
                 Header = NULL;
             }
-            else if ( TryNativeLateEntry(Header, client) )
+            else if ( Header != NULL && TryNativeLateEntry(Header, client) )
             {
                 Header = NULL;  // ownership transferred
             }
@@ -593,7 +593,7 @@ bool CDcsProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     {
         // stream already open
         // skip packet, but tickle the stream
-        stream->Tickle();
+        stream->Tickle(stream);
         // and delete packet
         delete Header;
     }
@@ -678,8 +678,10 @@ void CDcsProtocol::RefreshClientCache(int iModId)
     CClient *client = NULL;
     while ( (client = clients->FindNextClient(PROTOCOL_DCS, &index)) != NULL )
     {
-        // Only cache non-master, non-peer clients on this module
-        if ( !client->IsAMaster() && !client->IsPeer() && (client->GetReflectorModule() == moduleId) )
+        // Only cache non-peer clients on this module
+        // The active talker stays listed: the send loops exclude the sender of
+        // each packet, and the talker must hear a reply right after it stops.
+        if ( !client->IsPeer() && (client->GetReflectorModule() == moduleId) )
         {
             freshIps.push_back(client->GetIp());
         }
@@ -693,19 +695,49 @@ void CDcsProtocol::RefreshClientCache(int iModId)
     m_ClientCache[iModId].m_bInitialized = true;
 }
 
-void CDcsProtocol::SendToModuleClients(int iModId, const CBuffer &buffer, bool hasOwner, const CIp &ownerIp)
+template<bool Collision>
+void CDcsProtocol::SendToModule(int iModId, const CBuffer &buffer, bool hasOwner,
+                                const CIp &ownerIp, const CIp *sender)
 {
-    // Refresh cache if needed
-    RefreshClientCache(iModId);
-
-    // Send to cached clients (cache mutex is TX-thread-only, safe to hold during sends)
-    std::lock_guard<std::mutex> lock(m_ClientCache[iModId].m_Mutex);
-    for ( const CIp &ip : m_ClientCache[iModId].m_ClientIps )
     {
-        if ( hasOwner && ownerIp == ip )
-            continue;
-        m_Socket.SendVoice(buffer, ip);
+        // Refresh cache if needed
+        RefreshClientCache(iModId);
+
+        // Send to cached clients (cache mutex is TX-thread-only, safe to hold during sends)
+        std::lock_guard<std::mutex> lock(m_ClientCache[iModId].m_Mutex);
+        for ( const CIp &ip : m_ClientCache[iModId].m_ClientIps )
+        {
+            if ( (hasOwner && ownerIp == ip) || (Collision && *sender == ip) )
+                continue;
+            m_Socket.SendVoice(buffer, ip);
+        }
     }
+
+    // Also send to connected DCS peers if this is their linked module
+    // But skip the peer that originated this stream to prevent loops
+    // Use snapshotted owner data (captured under slot lock above)
+    CPeers *peers = g_Reflector.GetPeers();
+    int peerIndex = -1;
+    CPeer *peer = NULL;
+    while ( (peer = peers->FindNextPeer(PROTOCOL_DCS, &peerIndex)) != NULL )
+    {
+        CDcsPeer *dcsPeer = dynamic_cast<CDcsPeer *>(peer);
+        if ( dcsPeer == NULL || !dcsPeer->IsConnected() )
+            continue;
+
+        // Check if this packet's module matches the peer's local module
+        if ( g_Reflector.GetModuleLetter(iModId) != dcsPeer->GetLocalModule() )
+            continue;
+
+        // Skip if this stream originated from this peer (prevent mirror)
+        // Full IP:port match — peers always send from their well-known port
+        CIp peerIp = dcsPeer->GetIp();
+        peerIp.SetPort(htons(dcsPeer->GetPort()));
+        if ( (hasOwner && ownerIp == peerIp) || (Collision && *sender == peerIp) )
+            continue;
+        m_Socket.SendVoice(buffer, peerIp);
+    }
+    g_Reflector.ReleasePeers();
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -747,9 +779,13 @@ void CDcsProtocol::HandleQueue(void)
             m_StreamsCache[iModId].m_dvHeader = CDvHeaderPacket((const CDvHeaderPacket &)*packet);
             m_StreamsCache[iModId].m_iSeqCounter = 0;
             m_StreamsCache[iModId].m_uiOutboundStreamId = packet->GetStreamId();
-            // capture stream owner IP for send-time exclusion
-            m_StreamsCache[iModId].m_bHasOwner = false;
-            m_StreamsCache[iModId].m_bHasDcsTail = false;
+            auto &cache = m_StreamsCache[iModId];
+            const auto &origin = cache.m_dvHeader.GetOrigin();
+            const bool stamped = origin.hasOwner && origin.generation &&
+                origin.module == packet->GetModuleId() && origin.streamId == packet->GetStreamId();
+            cache.m_Owner = CDcsStreamCacheItem::None;
+            cache.m_bHasDcsTail = false;
+            // Keep the historical same-SID lookup for RX and unstamped inputs.
             CPacketStream *stream = g_Reflector.GetStream(packet->GetModuleId());
             if ( stream != NULL )
             {
@@ -759,26 +795,32 @@ void CDcsProtocol::HandleQueue(void)
                     const CIp *ownerIp = stream->GetOwnerIp();
                     if ( ownerIp != NULL )
                     {
-                        m_StreamsCache[iModId].m_OwnerIp = *ownerIp;
-                        m_StreamsCache[iModId].m_bHasOwner = true;
+                        cache.m_OwnerIp = *ownerIp;
+                        cache.m_Owner = CDcsStreamCacheItem::Live;
+                        if ( stamped && stream->ReservationLocked().generation != origin.generation &&
+                             !(*ownerIp == CIp(&origin.endpoint)) )
+                            cache.m_Owner = CDcsStreamCacheItem::Collision;
                     }
                 }
                 stream->Unlock();
+            }
+            if ( stamped && cache.m_Owner == CDcsStreamCacheItem::None )
+            {
+                *cache.m_OwnerIp.GetSockAddr() = origin.endpoint;
+                cache.m_Owner = CDcsStreamCacheItem::SenderOnly;
             }
         }
         else
         {
             // encode under slot lock, snapshot owner exclusion, send without lock
             CBuffer buffer;
-            bool hasOwner;
+            CDcsStreamCacheItem::Owner owner;
             CIp ownerIp;
-            uint16 outboundSid;
             {
                 std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
                 // snapshot owner exclusion fields for send loop
-                hasOwner = m_StreamsCache[iModId].m_bHasOwner;
+                owner = m_StreamsCache[iModId].m_Owner;
                 ownerIp = m_StreamsCache[iModId].m_OwnerIp;
-                outboundSid = m_StreamsCache[iModId].m_uiOutboundStreamId;
 
                 if ( packet->IsLastPacket() )
                 {
@@ -808,33 +850,14 @@ void CDcsProtocol::HandleQueue(void)
             // send it (no slot lock held)
             if ( buffer.size() > 0 )
             {
-                SendToModuleClients(iModId, buffer, hasOwner, ownerIp);
-
-                // Also send to connected DCS peers if this is their linked module
-                // But skip the peer that originated this stream to prevent loops
-                // Use snapshotted owner data (captured under slot lock above)
-                CPeers *peers = g_Reflector.GetPeers();
-                int peerIndex = -1;
-                CPeer *peer = NULL;
-                while ( (peer = peers->FindNextPeer(PROTOCOL_DCS, &peerIndex)) != NULL )
+                if ( owner == CDcsStreamCacheItem::Collision )
                 {
-                    CDcsPeer *dcsPeer = dynamic_cast<CDcsPeer *>(peer);
-                    if ( dcsPeer == NULL || !dcsPeer->IsConnected() )
-                        continue;
-
-                    // Check if this packet's module matches the peer's local module
-                    if ( packet->GetModuleId() != dcsPeer->GetLocalModule() )
-                        continue;
-
-                    // Skip if this stream originated from this peer (prevent mirror)
-                    // Full IP:port match — peers always send from their well-known port
-                    CIp peerIp = dcsPeer->GetIp();
-                    peerIp.SetPort(htons(dcsPeer->GetPort()));
-                    if ( hasOwner && ownerIp == peerIp )
-                        continue;
-                    m_Socket.SendVoice(buffer, peerIp);
+                    // Only TX replaces the cached header, never during a send.
+                    const CIp sender(&m_StreamsCache[iModId].m_dvHeader.GetOrigin().endpoint);
+                    SendToModule<true>(iModId, buffer, true, ownerIp, &sender);
                 }
-                g_Reflector.ReleasePeers();
+                else
+                    SendToModule<false>(iModId, buffer, owner != CDcsStreamCacheItem::None, ownerIp, nullptr);
             }
         }
 
@@ -959,25 +982,26 @@ bool CDcsProtocol::IsValidDvPacket(const CBuffer &Buffer, CDvHeaderPacket **head
     
     if ( (Buffer.size() >= 100) && (Buffer.Compare(tag, sizeof(tag)) == 0) )
     {
-        // The native stream ID starts at odd offset 43. Copy its wire bytes
-        // once so the header, voice and EOT use the same aligned value.
-        uint16 streamId;
-        ::memcpy(&streamId, Buffer.data() + 43, sizeof(streamId));
+        // stream id at an odd offset, so copy it. Byte order as in Append(uint16)
+        uint16 sid;
+        ::memcpy(&sid, &(Buffer.data()[43]), sizeof(sid));
+
+        // get the header
         *header = new CDvHeaderPacket((struct dstar_header *)&(Buffer.data()[4]),
-                                     streamId, 0x80);
+                                     sid, 0x80);
         
         // get the frame
         if ( ((Buffer.data()[45]) & 0x40) != 0 )
         {
             // it's the last frame
             *frame = new CDvLastFramePacket((struct dstar_dvframe *)&(Buffer.data()[46]),
-                                             streamId, Buffer.data()[45] & 0x1F);
+                                             sid, Buffer.data()[45] & 0x1F);
         }
         else
         {
             // it's a regular DV frame
             *frame = new CDvFramePacket((struct dstar_dvframe *)&(Buffer.data()[46]),
-                                         streamId, Buffer.data()[45]);
+                                         sid, Buffer.data()[45]);
         }
         
         // check validity of packets

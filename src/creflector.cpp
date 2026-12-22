@@ -8,7 +8,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -30,16 +29,17 @@
 #include "cconfig.h"
 #include <string.h>
 #include <chrono>
+#include <cstdlib>
+#include <cstdio>
+#include <stdexcept>
 #include <algorithm>
 #include <memory>
 #include <random>
 #include <cerrno>
-#include <cstdio>
 #include <system_error>
 #ifdef RUN_AS_DAEMON
 #include "csyslog.h"
 #endif
-#include <cstdlib>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/magic.h>
@@ -63,7 +63,6 @@
 
 CReflector::CReflector()
 {
-    m_bStopThreads = false;
     m_XmlReportThread = NULL;
     m_JsonReportThread = NULL;
     m_bJsonRunning = false;
@@ -82,7 +81,6 @@ CReflector::CReflector(const CCallsign &callsign)
 #ifdef DEBUG_DUMPFILE
     m_DebugFile.close();
 #endif
-    m_bStopThreads = false;
     m_XmlReportThread = NULL;
     m_JsonReportThread = NULL;
     m_bJsonRunning = false;
@@ -99,7 +97,9 @@ CReflector::CReflector(const CCallsign &callsign)
 
 CReflector::~CReflector()
 {
-    RequestStop();
+    if ( IsStopping() ) return;
+    m_State = State::Stopping;
+    WakeXmlForStop();
     if ( m_XmlReportThread != NULL )
     {
         m_XmlReportThread->join();
@@ -126,11 +126,36 @@ CReflector::~CReflector()
 
 bool CReflector::Start(void)
 {
+    if ( IsStopping() ) return false;
+    try
+    {
+        if ( StartComponents() ) return true;
+    }
+    catch ( const std::exception &error )
+    {
+        std::fprintf(stderr, "Reflector startup failed: %s\n", error.what());
+    }
+    catch (...)
+    {
+        std::fputs("Reflector startup failed\n", stderr);
+    }
+
+    // Only the startup owner unwinds. Never turn a blocked join, a concurrent
+    // request or an ordinary startup failure into exceptional termination.
+    bool unsafeExit = false;
+    if ( CoordinateStop(unsafeExit) == State::Incomplete && unsafeExit )
+    {
+        // Incomplete means live dependencies remain with no safe custodian
+        // after Start returns. Normal exit would re-enter their destructors.
+        std::_Exit(EXIT_FAILURE);
+    }
+    return false;
+}
+
+bool CReflector::StartComponents()
+{
     bool ok = true;
 
-    // reset stop flag
-    m_bStopThreads = false;
-    
     // init gate keeper
     ok &= g_GateKeeper.Init();
     
@@ -174,106 +199,193 @@ bool CReflector::Start(void)
         }
 #endif
     }
-    else
-    {
-        m_Protocols.Close();
-        if (g_Config.IsEchoEnabled())
-            ClearEcho();
-    }
-    
-    // done
     return ok;
 }
 
-void CReflector::RequestStop()
+void CReflector::WakeXmlForStop()
 {
-    // Serialize the stop predicate with entry into the XML wait.
+    // m_State already left Running. Taking the wait mutex orders this
+    // notification after any predicate check made by the XML thread.
     {
         std::lock_guard<std::mutex> lock(m_XmlMutex);
-        m_bStopThreads = true;
     }
-    m_XmlWake.notify_one();
+    m_XmlWake.notify_all();
 }
 
-void CReflector::Stop(void)
+CReflector::State CReflector::Stop()
 {
-    // stop & delete all threads
-    RequestStop();
+    bool unsafeExit = false;
+    const State result = CoordinateStop(unsafeExit);
+    // Only the elected owner can report an unsafe returned outcome.
+    // The coordinator has logged the failed dependency. Static teardown
+    // would invalidate retained workers or repeat unresolved destruction.
+    if ( result == State::Incomplete && unsafeExit )
+        std::_Exit(EXIT_FAILURE);
+    return result;
+}
 
-    // stop & delete report threads
-    if ( m_XmlReportThread != NULL )
-    {
-        m_XmlReportThread->join();
-        delete m_XmlReportThread;
-        m_XmlReportThread = NULL;
-    }
-    m_bJsonRunning = false;
-    if ( m_JsonReportThread != NULL )
-    {
-        m_JsonReportThread->join();
-        delete m_JsonReportThread;
-        m_JsonReportThread = NULL;
-    }
+CReflector::State CReflector::CoordinateStop(bool &unsafeExit)
+{
+    if ( IsStopping() ) return m_State.load();
+    GetClients();
+    State expected = State::Running;
+    const bool winner = m_State.compare_exchange_strong(expected, State::Stopping);
+    ReleaseClients();
+    if ( !winner ) return expected;
 
-    // stop & delete all router thread
-    for ( int i = 0; i < NB_OF_MODULES; i++ )
+    std::cerr << "Reflector stopping" << std::endl;
+    try
     {
-        if ( m_RouterThreads[i] != NULL )
+        StopComponents(unsafeExit);
+        m_State = State::Stopped;
+        std::cerr << "Reflector internal cleanup complete" << std::endl;
+    }
+    catch ( const std::exception &error )
+    {
+        m_State = State::Incomplete;
+        std::cerr << "Reflector cleanup incomplete: " << error.what() << std::endl;
+    }
+    catch (...)
+    {
+        m_State = State::Incomplete;
+        std::cerr << "Reflector cleanup incomplete: producer exit unconfirmed" << std::endl;
+    }
+    return m_State.load();
+}
+
+void CReflector::StopComponents(bool &unsafeExit)
+{
+    // Interrupt long waits together. Keep the data alive through producer exit.
+    WakeXmlForStop();
+    g_GateKeeper.RequestStop();
+    g_DmridDir.RequestStop();
+    g_YsfNodeDir.RequestStop();
+    g_NxdnIdDir.RequestStop();
+
+    // A failed join leaves its handle and dependencies in place. Still
+    // let independent producers finish their ordinary release obligations.
+    const char *unconfirmed = nullptr;
+    auto join = [&unconfirmed](std::thread *&thread, const char *phase) {
+        if ( !thread ) return;
+        try
         {
-            m_RouterThreads[i]->join();
-            delete m_RouterThreads[i];
-            m_RouterThreads[i] = NULL;
+            thread->join();
+            delete thread;
+            thread = nullptr;
         }
+        catch (...)
+        {
+            if ( !unconfirmed ) unconfirmed = phase;
+        }
+    };
+    join(m_XmlReportThread, "XML worker still owned");
+    m_bJsonRunning = false;
+    join(m_JsonReportThread, "JSON worker still owned");
+    for ( auto &router : m_RouterThreads )
+        join(router, "router join unconfirmed, ordinary duties unresolved");
+
+    // A router with unproved exit can still access protocol queues.
+    // Do not tear down those consumers underneath it.
+    for ( auto *router : m_RouterThreads )
+        if ( router )
+        {
+            unsafeExit = true;
+            throw std::runtime_error(unconfirmed);
+        }
+    try
+    {
+        m_Protocols.Close();
+    }
+    catch (...)
+    {
+        if ( !unconfirmed ) unconfirmed = "protocol join unconfirmed, ordinary duties unresolved";
+    }
+    if ( unconfirmed )
+    {
+        unsafeExit = true;
+        throw std::runtime_error(unconfirmed);
     }
 
-    // close protocols
-    m_Protocols.Close();
-    if (g_Config.IsEchoEnabled())
-        ClearEcho();
+    // All ordinary producers are gone. No further peer or stream
+    // mutation is possible. Workers can only publish until Seal.
+    for ( auto &stream : m_Streams )
+    {
+        CClient *owner = stream.GetOwnerClient();
+        if ( owner && m_Clients.IsClient(owner) && owner->IsAMaster() )
+            owner->NotAMaster();
+        stream.SetOwnerClient(nullptr);
+        stream.Seal();
+    }
+    try
+    {
+        if ( !g_Transcoder.Close(m_Streams.data(), m_Streams.size()) )
+            unconfirmed = "unresolved transcoder ownership or worker";
+    }
+    catch (...)
+    {
+        unconfirmed = "transcoder worker termination unconfirmed";
+    }
+    if ( !unconfirmed )
+    {
+        for ( auto &stream : m_Streams )
+            stream.DisposeResidual();
+        for ( auto &pending : m_PendingEntries )
+            pending.Clear();
+        // Routers and protocol TX have joined. Drop any unfinished recording.
+        if ( g_Config.IsEchoEnabled() )
+            ClearEcho();
+        if ( !m_Peers.ReleaseClientAliases(m_Clients) )
+            unconfirmed = "peer client ownership unresolved";
+    }
 
-    // close transcoder
-    g_Transcoder.Close();
-    
-    // close gatekeeper
-    g_GateKeeper.Close();
-    
-    // close databases
-    g_DmridDir.Close();
-    g_YsfNodeDir.Close();
+    // Stop independent helpers even if one join fails. Retain their
+    // storage and the first failure until the process owner decides.
+    try { g_GateKeeper.Close(); }
+    catch (...) { if ( !unconfirmed ) unconfirmed = "gatekeeper join unconfirmed"; }
+    try { g_DmridDir.Close(); }
+    catch (...) { if ( !unconfirmed ) unconfirmed = "DMR directory join unconfirmed"; }
+    try { g_YsfNodeDir.Close(); }
+    catch (...) { if ( !unconfirmed ) unconfirmed = "YSF directory join unconfirmed"; }
+    try { g_NxdnIdDir.Close(); }
+    catch (...) { if ( !unconfirmed ) unconfirmed = "NXDN directory join unconfirmed"; }
+    if ( unconfirmed )
+    {
+        unsafeExit = true;
+        throw std::runtime_error(unconfirmed);
+    }
 
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // stream opening & closing
 
-CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client)
+CStreamReservation CReflector::OpenStream(CDvHeaderPacket *&DvHeader, CClient *client)
 {
-    CPacketStream *retStream = NULL;
+    CStreamReservation reservation;
 
     // Caller MUST hold the Clients lock. This function may TEMPORARILY
     // release it during the transcoder handshake (see Phase 2 below). On
     // return the Clients lock is always re-acquired, but the `client`
     // pointer passed in may have been freed if the client's keepalive
     // expired mid-handshake — DO NOT dereference it after this returns.
-    // Existing callers only use `client` on the failure path (via
-    // TryLateEntry), which runs when we return NULL BEFORE the release/
-    // re-acquire cycle, so they are safe.
+    // Refusal retains the header. If admission was consumed but retired
+    // during negotiation, both the returned reservation and header are empty.
 
     // check sid is not NULL
-    if ( DvHeader->GetStreamId() == 0 )
+    if ( IsStopping() || DvHeader->GetStreamId() == 0 )
     {
-        return NULL;
+        return {};
     }
 
     // check if client is valid candidate
     if ( !m_Clients.IsClient(client) || client->IsAMaster() )
     {
-        return NULL;
+        return {};
     }
 
     if (g_Config.IsEchoEnabled() &&
         IsEchoPlayback(DvHeader->GetStreamId(), client->GetProtocol(), client->GetIp()))
-        return NULL;
+        return {};
 
     // check if no stream with same streamid already open (prevent loops)
     if ( IsStreamOpen(DvHeader) )
@@ -281,7 +393,7 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
         std::cout << "Detected stream loop on module " << DvHeader->GetRpt2Module()
                   << " for client " << client->GetCallsign()
                   << " with sid " << DvHeader->GetStreamId() << std::endl;
-        return NULL;
+        return {};
     }
 
     // get the module's queue
@@ -289,7 +401,7 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
     CPacketStream *stream = GetStream(module);
     if ( stream == NULL )
     {
-        return NULL;
+        return {};
     }
 
     const bool echo = IsEchoModule(module);
@@ -301,12 +413,12 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
             client->IsPeer() || !DvHeader->IsLocalOrigin() ||
             (protocol != PROTOCOL_DPLUS && client->GetReflectorModule() != module) ||
             !client->IsAlive())
-            return NULL;
+            return {};
         // Ambiguous endpoint ownership cannot support a private reply.
         int index = -1;
         if (m_Clients.FindNextClient(client->GetIp(), protocol, &index) != client ||
             m_Clients.FindNextClient(client->GetIp(), protocol, &index))
-            return NULL;
+            return {};
     }
 
     // ----- Phase 1: reserve the stream (stream lock + Clients lock held) -----
@@ -322,7 +434,7 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
         if (!echo) client->CancelEcho();
         client->SetMasterOfModule(module);
         client->Heard();
-        retStream = stream;
+        reservation = stream->ReservationLocked();
 
         // The header is deferred — it stays in m_DvHeader with
         // m_bHasPendingHeader set, and AttachCodecStream() below emits
@@ -336,7 +448,9 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
             m_Echo.reset(new CEchoRecording(*client, *DvHeader));
             stream->BeginEcho(g_Config.GetEchoMaxSeconds(), m_Echo->link);
             wakeXml = MarkEchoChange();
-            stream->AttachCodecStream(NULL, false);
+            // Private Echo: deliberate null codec, no AMBEd request or release.
+            CCodecStream *none = NULL;
+            stream->AttachCodecStream(reservation, none, false);
         }
         inputCodec = stream->GetInputCodec();
         // Capture the source's full codec set (single-codec for native
@@ -370,7 +484,7 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
 
     if ( !opened )
     {
-        return NULL;
+        return {};
     }
 
     // Header ownership: on success Open() copied the header into m_DvHeader
@@ -383,7 +497,7 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
     DvHeader = NULL;
 
     if (echo)
-        return retStream; // no AMBEd request, including the native-codec fallback
+        return reservation; // no AMBEd request, including the native-codec fallback
 
     // ----- Phase 2: negotiate transcoder WITHOUT holding reflector locks -----
     // g_Transcoder.GetStream() blocks up to ~1050ms waiting for AMBEd. With
@@ -443,96 +557,114 @@ CPacketStream *CReflector::OpenStream(CDvHeaderPacket *DvHeader, CClient *client
     CCodecStream *codecStream = NULL;
     if ( transcodeInputCodec != CODEC_NONE )
     {
-        codecStream = g_Transcoder.GetStream(stream, transcodeInputCodec);
+        codecStream = g_Transcoder.GetStream(reservation, transcodeInputCodec);
     }
 
-    // ----- Phase 3: attach the codec stream (stream lock only) -----
-    // AttachCodecStream handles the case where CloseStream fired during
-    // Phase 2 (it releases the codec stream and drops buffered frames).
+    // Serialize the final authorization with Stop. Retain the slot across
+    // the decision and replay, but drop Clients before touching any queue.
+    GetClients();
     stream->Lock();
-    stream->AttachCodecStream(codecStream);
+    const bool stopping = IsStopping();
+    ReleaseClients();
+    const bool silent = stopping && stream->AcceptsLocked(reservation) && stream->IsCodecPending();
+    stream->AttachCodecStream(reservation, codecStream, true, stopping);
     stream->Unlock();
+    if ( codecStream )
+    {
+        if ( !g_Transcoder.ReleaseStream(codecStream, reservation, !silent) )
+            stream->BlockReuse();
+    }
 
     // Re-acquire Clients for the caller. The `client` parameter may now be
     // stale (see contract comment at top); the caller must not dereference
     // it. The reflector's ReleaseStreamOwner path handles stale owner
     // pointers on the stream itself.
     GetClients();
-
-    return retStream;
+    stream->Lock();
+    const bool current = !IsStopping() && stream->AcceptsLocked(reservation);
+    stream->Unlock();
+    return current ? reservation : CStreamReservation();
 }
 
-bool CReflector::CloseStream(CPacketStream *stream)
+bool CReflector::CloseStream(CStreamReservation reservation, bool expiredOnly,
+                             std::unique_ptr<CPacket> last)
 {
+    const int idx = BeginDrain(reservation, expiredOnly, std::move(last));
+    if ( idx < 0 ) return false;
+    int waitedMs = 0;
+    const auto progress = AdvanceDrain(reservation, idx, waitedMs, false);
+    return progress == CloseProgress::Finished || progress == CloseProgress::RetirementPending;
+}
+
+int CReflector::BeginDrain(CStreamReservation reservation, bool expiredOnly,
+                           std::unique_ptr<CPacket> last)
+{
+    CPacketStream *stream = reservation.slot;
     //
     if ( stream == NULL )
     {
-        return false;
+        return -1;
     }
 
-    // Serialise CloseStream on this stream. The old design relied on
-    // a single-caller invariant for the drain-loop's lock-free read of
-    // m_CodecStream, but that invariant can break when e.g. the
-    // RouterThread's orphan-close path races with a protocol's
-    // OnDvLastFramePacketIn close path on the same stream. If another
-    // thread is already closing this stream, bail out — there is
-    // nothing useful for us to do and proceeding would race on
-    // m_CodecStream. Return false so the caller knows it was a no-op
-    // (the RouterThread relies on this to suppress a log-spam loop
-    // while the other closer is still draining).
-    if ( !stream->TryBeginClose() )
+    int moduleIdx = -1;
+    for ( int i = 0; i < (int)m_Streams.size(); i++ )
     {
-        return false;
+        if ( &m_Streams[i] == stream )
+        {
+            moduleIdx = i;
+            break;
+        }
     }
+    // Validate membership before dereferencing a borrowed slot. The winner
+    // alone may drain, release the master and promote a waiter.
+    if ( moduleIdx < 0 || !stream->ClaimClose(reservation, expiredOnly, std::move(last)) )
+        return -1;
 
-    // Wait for the transcoder pipeline to drain before closing.
-    // Call IsEmpty() WITHOUT holding the stream lock to avoid ABBA deadlock:
-    // the drain loop would hold stream lock then acquire codec lock (via
-    // CCodecStream::IsEmpty), while CCodecStream::Task() holds codec lock
-    // then acquires stream lock (for jitter buffer release).
-    //
-    // After the ambed-decoupling rework (jitter buffer releases packets
-    // on a fixed 20 ms cadence regardless of ambed state), the drain
-    // proceeds at one packet per JITTER_BUFFER_FRAME_MS once the source
-    // stops pushing — so worst-case wall-clock is roughly the jitter
-    // buffer occupancy × 20 ms. Steady-state occupancy is ~8 frames
-    // (~160 ms); a burst-at-close pathology can leave up to ~50 frames
-    // (~1000 ms). The 2000 ms cap is the safety bound for the
-    // pathological case; it's not normally reached.
-    //
-    // The stall-detection logic that used to live here was specifically
-    // for the pre-rework architecture where ambed could wedge the
-    // pipeline indefinitely (packets piled in m_LocalQueue, never
-    // released). With ambed now structurally optional in the audio
-    // path, "stall" is no longer a possible state — the jitter timer
-    // always advances. So the drain reduces to: "wait until empty, or
-    // until the absolute cap as a hard safety bound."
+    ClearPromoted(reservation, moduleIdx);
+    return moduleIdx;
+}
+
+void CReflector::ClearPromoted(CStreamReservation reservation, int moduleIdx)
+{
+    // Retire only this promoted reservation, while its ID is still valid.
+    // Never hold the slot or pending lock across drain or codec teardown.
+    {
+        std::lock_guard<std::mutex> lock(m_PendingMutex[moduleIdx]);
+        CPendingEntry &pending = m_PendingEntries[moduleIdx];
+        if ( pending.IsPromoted() && pending.GetPromotedStream() == reservation )
+        {
+            pending.Clear();
+        }
+    }
+}
+
+// A protocol claimant waits here. The router yields to its own fan-out
+// after each idle wait, retaining the same claim and requested-sleep budget.
+CReflector::CloseProgress CReflector::AdvanceDrain(CStreamReservation reservation,
+    int moduleIdx, int &waitedMs, bool yieldToRouter)
+{
     static const int MAX_DRAIN_WAIT_MS = 2000;
     static const int DRAIN_POLL_MS = 10;
-
-    int  waitedMs = 0;
-    bool bEmpty = false;
-
-    while ( waitedMs < MAX_DRAIN_WAIT_MS )
+    CPacketStream *stream = reservation.slot;
+    CPacketStream::Drain outcome;
+    for (;;)
     {
-        bEmpty = stream->IsEmpty();
-        if ( bEmpty ) break;
-
+        const bool upstreamEmpty = stream->PipelineEmpty();
+        {
+            std::lock_guard<std::mutex> lock(stream->m_Mutex);
+            outcome = stream->SealDrainLocked(reservation, upstreamEmpty, IsStopping(),
+                                              waitedMs >= MAX_DRAIN_WAIT_MS);
+        }
+        if ( outcome != CPacketStream::Drain::Pending ) break;
         CTimePoint::TaskSleepFor(DRAIN_POLL_MS);
         waitedMs += DRAIN_POLL_MS;
+        if ( yieldToRouter && waitedMs < MAX_DRAIN_WAIT_MS )
+            return CloseProgress::Waiting;
     }
 
-    if ( !bEmpty )
-    {
-        // Reached the absolute cap. The pathological case where this
-        // can fire today is a Phase-2 OpenStream burst that leaves >100
-        // frames queued, which exceeds the cap's release budget. Log
-        // for diagnosis; the destructor will drop the remaining
-        // packets and the per-CCodecStream warning line will quantify
-        // the loss.
-        std::cout << "Warning: CloseStream drain hit " << MAX_DRAIN_WAIT_MS
-                  << "ms cap, some packets may be lost" << std::endl;
-    }
+    // Unpublished opening aborts have no header delivery to certify.
+    const bool bEmpty = outcome != CPacketStream::Drain::Interrupted;
+    CPacketStream::Summary summary;
 
     // Snapshot what we need under the stream + clients locks, then
     // release both before calling into the GateKeeper. This keeps the
@@ -545,7 +677,6 @@ bool CReflector::CloseStream(CPacketStream *stream)
     stream->Lock();
 
     CClient *client = stream->GetOwnerClient();
-    CClient *clientToDisconnect = NULL;
     // A disconnected echo owner can already be gone. The reservation and
     // opening header remain valid until EndClose, including for accounting.
     const bool echo = stream->IsEchoReserved() && stream->IsOpen();
@@ -569,14 +700,9 @@ bool CReflector::CloseStream(CPacketStream *stream)
         // client no longer a master
         client->NotAMaster();
 
-        // Capture the pointer for potential loop-disconnect below, then
-        // NULL it under the stream lock so no other thread can
-        // dereference it after we release the clients lock.
-        // GetOwnerIp() uses the cached copy set at Open() time.
+        // Removal can revoke this borrow while the gatekeeper runs.
         if ( !clientIsPeer )
-        {
-            clientToDisconnect = client;
-        }
+            stream->m_DisconnectCandidate = client;
         stream->SetOwnerClient(NULL);
     }
 
@@ -608,50 +734,61 @@ bool CReflector::CloseStream(CPacketStream *stream)
     }
 
     // close stream — resets state and releases transcoder stream
-    stream->Close();
+    const bool released = stream->Close();
 
-    // now safe to disconnect the looping client
-    if ( shouldDisconnect && clientToDisconnect != NULL )
+    // Clients protects both revocation and use. Never retain this pointer
+    // locally across unlock, even if a replacement uses the same address.
+    GetClients();
+    CClient *candidate = stream->m_DisconnectCandidate;
+    stream->m_DisconnectCandidate = nullptr;
+    if ( !released )
     {
-        GetClients();
-        if (m_Clients.IsClient(clientToDisconnect) &&
-            (!echo || (closingLink && closingLink->valid && clientToDisconnect->EchoLink() == closingLink)))
-        {
-            std::cout << "Loop detection: removing client " << clientToDisconnect->GetCallsign() << std::endl;
-            m_Clients.RemoveClient(clientToDisconnect);
-        }
         ReleaseClients();
+        stream->Lock();
+        if ( !stream->m_RouterBusy && (stream->empty() || stream->m_Loss.FailedTransfer()) )
+            stream->SnapshotLocked(summary, false);
+        stream->Unlock();
+        summary.Print(GetModuleLetter(moduleIdx), "retained", m_Protocols.Size());
+        return CloseProgress::Failed;
     }
-
-    // check for pending late entry on this module
-    int moduleIdx = -1;
-    for ( int i = 0; i < (int)m_Streams.size(); i++ )
+    // A private recording disconnects only the owner of the same, still valid token.
+    if ( shouldDisconnect && candidate && m_Clients.IsClient(candidate) && !candidate->IsAMaster() &&
+         (!echo || (closingLink && closingLink->valid && candidate->EchoLink() == closingLink)) )
     {
-        if ( &m_Streams[i] == stream )
+        std::cout << "Loop detection: removing client " << candidate->GetCallsign() << std::endl;
+        m_Clients.RemoveClient(candidate);
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_PendingMutex[moduleIdx]);
+        stream->Lock();
+        // Even an empty FIFO can have a final packet in router custody.
+        // Never wait for the router here: it can itself be the closer.
+        if ( bEmpty )
         {
-            moduleIdx = i;
-            break;
+            stream->SnapshotLocked(summary, false);
+            stream->EndClose();
         }
+        else
+            stream->AwaitRouterLocked();
+        stream->Unlock();
+        if ( bEmpty ) PromotePendingEntry(moduleIdx);
     }
-    if ( moduleIdx >= 0 )
-    {
-        PromotePendingEntry(moduleIdx);
-    }
+    ReleaseClients();
+    if ( reservation.generation == UINT64_MAX )
+        std::cout << "Stream generations exhausted on module " << GetModuleLetter(moduleIdx) << std::endl;
 
-    // release the close serialization — the next CloseStream on this
-    // stream is now permitted to run (after the next Open() cycle, the
-    // stream is no longer "closing").
-    stream->EndClose();
-
-    return true;
+    summary.Print(GetModuleLetter(moduleIdx), "settled", m_Protocols.Size());
+    return bEmpty ? CloseProgress::Finished : CloseProgress::RetirementPending;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // late entry support
 
-bool CReflector::TryLateEntry(CDvHeaderPacket *DvHeader, CClient *client)
+bool CReflector::TryLateEntry(CDvHeaderPacket *&DvHeader, CClient *client)
 {
-    // clients MUST be locked by caller
+    // Clients held. Only a retained header can enter the waiting state.
+    if ( IsStopping() || !DvHeader || !m_Clients.IsClient(client) )
+        return false;
     char module = DvHeader->GetRpt2Module();
     if (IsEchoModule(module) || (g_Config.IsEchoEnabled() &&
         IsEchoPlayback(DvHeader->GetStreamId(), client->GetProtocol(), client->GetIp())))
@@ -660,7 +797,24 @@ bool CReflector::TryLateEntry(CDvHeaderPacket *DvHeader, CClient *client)
     if ( idx < 0 )
         return false;
 
+    // A second copy of an open transmission must not wait and be played after
+    // the first one ends. Another callsign means another station that uses the
+    // same stream ID by chance. It may wait. Clients guards the open headers.
+    for ( CPacketStream &open : m_Streams )
+    {
+        if ( open.IsOpen() && open.GetStreamId() == DvHeader->GetStreamId() &&
+             open.GetUserCallsign().HasSameCallsign(DvHeader->GetMyCallsign()) )
+            return false;
+    }
+
     std::lock_guard<std::mutex> lock(m_PendingMutex[idx]);
+
+    // No future reservation exists once the last identity is allocated.
+    m_Streams[idx].Lock();
+    const bool exhausted = m_Streams[idx].ExhaustedLocked();
+    m_Streams[idx].Unlock();
+    if ( exhausted )
+        return false;
 
     // only one pending entry per module
     if ( m_PendingEntries[idx].IsActive() )
@@ -670,15 +824,16 @@ bool CReflector::TryLateEntry(CDvHeaderPacket *DvHeader, CClient *client)
 
     // stash it
     m_PendingEntries[idx].Set(DvHeader, client);
+    DvHeader = NULL;
 
     std::cout << "Late entry: stashed pending on module " << module
               << " for " << client->GetCallsign()
-              << " with sid " << DvHeader->GetStreamId() << std::endl;
+              << " with sid " << m_PendingEntries[idx].GetStreamId() << std::endl;
 
     return true;
 }
 
-bool CReflector::BufferPendingFrame(uint16 streamId, CPacket *frame, int protocol, const CIp *ip)
+bool CReflector::BufferPendingFrame(uint16 streamId, std::unique_ptr<CPacket> &frame, int protocol, const CIp *ip)
 {
     for ( int i = 0; i < NB_OF_MODULES; i++ )
     {
@@ -699,11 +854,13 @@ bool CReflector::BufferPendingFrame(uint16 streamId, CPacket *frame, int protoco
         // if promoted, forward directly to stream
         if ( pending.IsPromoted() )
         {
-            CPacketStream *stream = pending.GetPromotedStream();
+            CStreamReservation stream = pending.GetPromotedStream();
             stream->Lock();
-            stream->Push(frame);
+            const bool current = stream->AcceptsLocked(stream);
+            if ( current )
+                stream->Push(std::move(frame));
             stream->Unlock();
-            return true;
+            return current;
         }
 
         // if buffering, try to buffer
@@ -725,7 +882,7 @@ bool CReflector::BufferPendingFrame(uint16 streamId, CPacket *frame, int protoco
     return false;
 }
 
-CPacketStream *CReflector::GetPromotedStream(uint16 streamId, int protocol, const CIp *ip)
+CStreamReservation CReflector::GetPromotedStream(uint16 streamId, bool cancelWaiting, int protocol, const CIp *ip)
 {
     for ( int i = 0; i < NB_OF_MODULES; i++ )
     {
@@ -737,37 +894,55 @@ CPacketStream *CReflector::GetPromotedStream(uint16 streamId, int protocol, cons
             return pending.GetPromotedStream();
         }
     }
-    return NULL;
-}
+    if ( !cancelWaiting )
+        return {};
 
-void CReflector::CancelPendingEntry(uint16 streamId, int protocol, const CIp *ip)
-{
-    for ( int i = 0; i < NB_OF_MODULES; i++ )
+    // Preserve promoted-first SID selection. Promotion can win between
+    // passes, so decide cancellation or forwarding under the same mutex.
+    for ( int i = 0; i < NB_OF_MODULES; ++i )
     {
         std::lock_guard<std::mutex> lock(m_PendingMutex[i]);
         CPendingEntry &pending = m_PendingEntries[i];
-
         if ( pending.IsActive() && pending.GetStreamId() == streamId && pending.MatchesSource(protocol, ip) )
         {
+            if ( pending.IsPromoted() )
+                return pending.GetPromotedStream();
             std::cout << "Late entry: cancelled pending on module " << GetModuleLetter(i) << std::endl;
             pending.Clear();
-            return;
+            break;
         }
+    }
+    return {};
+}
+
+// Called only for an actual removal under Clients, never during destruction.
+void CReflector::ForgetClient(CClient *client)
+{
+    for ( int i = 0; i < NB_OF_MODULES; ++i )
+    {
+        if ( m_Streams[i].m_DisconnectCandidate == client )
+            m_Streams[i].m_DisconnectCandidate = nullptr;
+
+        std::lock_guard<std::mutex> lock(m_PendingMutex[i]);
+        CPendingEntry &pending = m_PendingEntries[i];
+        if ( pending.GetClient() == client && !pending.IsPromoted() )
+            pending.Clear();
     }
 }
 
 void CReflector::PromotePendingEntry(int moduleIdx)
 {
-    // Lock order: Clients THEN PendingMutex
-    // TryLateEntry acquires Clients (held by caller) then PendingMutex,
-    // so we must use the same order here to prevent ABBA deadlock.
-    GetClients();
-    std::lock_guard<std::mutex> lock(m_PendingMutex[moduleIdx]);
+    // Caller holds Clients then the module pending mutex through replay.
     CPendingEntry &pending = m_PendingEntries[moduleIdx];
 
-    if ( !pending.IsActive() )
+    if ( !pending.IsBuffering() && pending.GetState() != CPendingEntry::HEADER_ONLY )
     {
-        ReleaseClients();
+        return;
+    }
+
+    if ( IsStopping() )
+    {
+        pending.Clear();
         return;
     }
 
@@ -775,7 +950,6 @@ void CReflector::PromotePendingEntry(int moduleIdx)
     {
         std::cout << "Late entry: pending expired on module " << GetModuleLetter(moduleIdx) << std::endl;
         pending.Clear();
-        ReleaseClients();
         return;
     }
 
@@ -786,7 +960,14 @@ void CReflector::PromotePendingEntry(int moduleIdx)
     {
         std::cout << "Late entry: client no longer valid on module " << GetModuleLetter(moduleIdx) << std::endl;
         pending.Clear();
-        ReleaseClients();
+        return;
+    }
+
+    // D10-B: the wire SID may have become active while this header waited.
+    // Clients still serializes admission and the previous slot has retired.
+    if ( IsStreamOpen(pending.GetHeader()) )
+    {
+        pending.Clear();
         return;
     }
 
@@ -817,7 +998,9 @@ void CReflector::PromotePendingEntry(int moduleIdx)
         // transcoding is unavailable for late-entry streams — acceptable
         // because the promotion itself already implies we lost the start of
         // the transmission.
-        stream->AttachCodecStream(NULL, /*transcodeRequested=*/false);
+        const auto reservation = stream->ReservationLocked();
+        CCodecStream *codecStream = NULL;
+        stream->AttachCodecStream(reservation, codecStream, /*transcodeRequested=*/false);
 
         stream->Unlock();
 
@@ -828,12 +1011,15 @@ void CReflector::PromotePendingEntry(int moduleIdx)
         OnStreamOpen(stream->GetUserCallsign());
 
         // replay buffered frames
-        pending.ReplayInto(stream);
+        pending.ReplayInto(reservation);
 
         // transition to promoted state for ongoing frame forwarding
-        pending.Promote(stream);
-
-        ReleaseClients();
+        stream->Lock();
+        if ( stream->AcceptsLocked(reservation) )
+            pending.Promote(reservation);
+        else
+            pending.Clear();
+        stream->Unlock();
     }
     else
     {
@@ -841,7 +1027,6 @@ void CReflector::PromotePendingEntry(int moduleIdx)
         stream->Unlock();
         std::cout << "Late entry: failed to open stream on module " << GetModuleLetter(moduleIdx) << std::endl;
         pending.Clear();
-        ReleaseClients();
     }
 }
 
@@ -907,106 +1092,112 @@ void CReflector::FinishEcho()
     if (wakeXml) m_XmlWake.notify_one();
 }
 
-// All protocol and router threads have joined. RX may have queued a final
-// packet after the router stopped. No codec is attached to this module.
+// All protocol and router threads have joined, and the core shutdown has
+// sealed and disposed of the slot residue. No codec is attached to this module.
 void CReflector::ClearEcho()
 {
     auto *stream = GetStream(g_Config.GetEchoModule());
     if (!stream) return;
-    while (!stream->empty())
-    {
-        delete stream->front();
-        stream->pop();
-    }
-    if (stream->IsOpen())
-    {
-        CClient *owner = stream->GetOwnerClient();
-        if (owner && m_Clients.IsClient(owner)) owner->NotAMaster();
-        stream->Close();
-    }
+    stream->Lock();
     m_Echo.reset();
     stream->ReleaseEcho();
+    stream->Unlock();
 }
 
-void CReflector::RouteEcho(CPacketStream *stream)
+// Echo module router only, in place of the ordinary fan-out. The packet
+// never reaches a protocol queue, a peer or AMBEd. Freed after unlock.
+void CReflector::RecordEcho(CPacketStream *stream, std::unique_ptr<CPacket> packet)
 {
-    std::mt19937 rng(std::random_device{}());
-    while (!m_bStopThreads)
+    stream->Lock();
+    // The admission snapshot already holds the header. Only this
+    // private consumer ever sees packets from the dedicated module.
+    if (m_Echo && !packet->IsDvHeader() && m_Echo->link->valid)
     {
-        std::unique_ptr<CEchoRecording> ready;
-        stream->Lock();
-        if (!stream->empty())
+        auto *frame = dynamic_cast<CDvFramePacket *>(packet.get());
+        if (!frame || !frame->HasAmbeData() ||
+            (!m_Echo->frames.empty() && m_Echo->frames.back()->IsLastPacket()))
+            m_Echo->link->valid = false;
+        else
         {
-            std::unique_ptr<CPacket> packet(stream->front());
-            stream->pop();
-            // The admission snapshot already holds the header. Only this
-            // private consumer ever sees packets from the dedicated module.
-            if (m_Echo && !packet->IsDvHeader() && m_Echo->link->valid)
+            try
             {
-                auto *frame = dynamic_cast<CDvFramePacket *>(packet.get());
-                if (!frame || !frame->HasAmbeData() ||
-                    (!m_Echo->frames.empty() && m_Echo->frames.back()->IsLastPacket()))
-                    m_Echo->link->valid = false;
-                else
-                {
-                    m_Echo->frames.emplace_back(frame);
-                    packet.release();
-                }
+                m_Echo->frames.emplace_back(frame);
+                packet.release();
             }
-            stream->Unlock();
-            continue;
-        }
-        bool wakeXml = false;
-        if (m_Echo && stream->EchoClosed())
-        {
-            if (m_Echo->link->valid && m_Echo->frames.size() > 1 &&
-                m_Echo->frames.back()->IsLastPacket())
-                ready = std::move(m_Echo);
-            else
+            catch (const std::bad_alloc &)
             {
-                m_Echo.reset();
-                wakeXml = ReleaseEchoReservation(stream);
+                // The packet stays with this scope. Never play a partial recording.
+                m_Echo->link->valid = false;
             }
         }
-        stream->Unlock();
-        if (wakeXml) m_XmlWake.notify_one();
-
-        if (ready)
-        {
-            CProtocol *protocol = m_Protocols.GetProtocol(ready->protocol - 1);
-            uint16 source = ready->header.GetStreamId();
-            uint16 sid = std::uniform_int_distribution<unsigned>(1, 65535)(rng);
-            // Serialize ID selection with OpenStream and pending promotion.
-            // Avoid IDs held by pending entries as well as open streams.
-            GetClients();
-            PruneEchoGuards();
-            for (;;)
-            {
-                ready->header.SetStreamId(sid);
-                bool busy = sid == source || IsStreamOpen(&ready->header) ||
-                    IsEchoPlayback(sid, ready->protocol, ready->ip);
-                for (int i = 0; !busy && i < NB_OF_MODULES; ++i)
-                {
-                    std::lock_guard<std::mutex> lock(m_PendingMutex[i]);
-                    busy = m_PendingEntries[i].IsActive() && m_PendingEntries[i].GetStreamId() == sid;
-                }
-                if (!busy) break;
-                if (++sid == 0) sid = 1;
-            }
-            {
-                std::lock_guard<std::mutex> lock(m_EchoGuardMutex);
-                if (m_EchoGuards.size() >= NB_OF_MODULES) m_EchoGuards.pop_front();
-                m_EchoGuards.push_back({sid, ready->protocol, ready->ip,
-                    std::chrono::steady_clock::time_point::max()});
-            }
-            ReleaseClients();
-            CCallsign rpt = protocol->GetReflectorCallsign();
-            rpt.SetModule(g_Config.GetEchoModule());
-            ready->header.SetRpt2Callsign(rpt);
-            protocol->QueueEcho(std::move(ready));
-        }
-        CTimePoint::TaskSleepFor(10);
     }
+    stream->Unlock();
+}
+
+namespace
+{
+// Out of line: the random source is used only by the Echo router.
+__attribute__((noinline)) uint16 RandomEchoStreamId()
+{
+    std::random_device rd;
+    return static_cast<uint16>(std::uniform_int_distribution<unsigned>(1, 65535)(rd));
+}
+}
+
+// Echo module router only, on its idle path. The core closer or this
+// router has settled the slot. Hand a complete recording to the TX task
+// of the originating protocol, otherwise release the reservation.
+void CReflector::CompleteEcho(CPacketStream *stream)
+{
+    std::unique_ptr<CEchoRecording> ready;
+    bool wakeXml = false;
+    stream->Lock();
+    if (m_Echo && stream->EchoClosed() && stream->empty() && !stream->m_RouterBusy)
+    {
+        if (m_Echo->link->valid && m_Echo->frames.size() > 1 &&
+            m_Echo->frames.back()->IsLastPacket())
+            ready = std::move(m_Echo);
+        else
+        {
+            m_Echo.reset();
+            wakeXml = ReleaseEchoReservation(stream);
+        }
+    }
+    stream->Unlock();
+    if (wakeXml) m_XmlWake.notify_one();
+    if (!ready) return;
+
+    CProtocol *protocol = m_Protocols.GetProtocol(ready->protocol - 1);
+    uint16 source = ready->header.GetStreamId();
+    uint16 sid = RandomEchoStreamId();
+    // Serialize ID selection with OpenStream and pending promotion.
+    // Avoid IDs held by pending entries as well as open streams.
+    GetClients();
+    PruneEchoGuards();
+    for (;;)
+    {
+        ready->header.SetStreamId(sid);
+        bool busy = sid == source || IsStreamOpen(&ready->header) ||
+            IsEchoPlayback(sid, ready->protocol, ready->ip);
+        for (int i = 0; !busy && i < NB_OF_MODULES; ++i)
+        {
+            std::lock_guard<std::mutex> lock(m_PendingMutex[i]);
+            busy = m_PendingEntries[i].IsActive() && m_PendingEntries[i].GetStreamId() == sid;
+        }
+        if (!busy) break;
+        if (++sid == 0) sid = 1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_EchoGuardMutex);
+        if (m_EchoGuards.size() >= NB_OF_MODULES) m_EchoGuards.pop_front();
+        m_EchoGuards.push_back({sid, ready->protocol, ready->ip,
+            std::chrono::steady_clock::time_point::max()});
+    }
+    ReleaseClients();
+    CCallsign rpt = protocol->GetReflectorCallsign();
+    rpt.SetModule(g_Config.GetEchoModule());
+    ready->header.SetRpt2Callsign(rpt);
+    protocol->QueueEcho(std::move(ready));
 }
 
 void CReflector::RouterThread(CReflector *This, CPacketStream *streamIn)
@@ -1016,17 +1207,25 @@ void CReflector::RouterThread(CReflector *This, CPacketStream *streamIn)
 
     // get on input queue
     CPacket *packet;
-    if (This->IsEchoModule(uiModuleId))
-    {
-        This->RouteEcho(streamIn);
-        return;
-    }
+    CStreamReservation draining;
+    int moduleIdx = -1;
+    int waitedMs = 0;
+    // The private Echo module keeps this slot lifecycle but never fans out.
+    const bool echo = This->IsEchoModule(uiModuleId);
 
-    while ( !This->m_bStopThreads )
+    for (;;)
     {
-        // any packet in our input queue ?
+        // The stopping observation authorizes this pop under slot protection.
         streamIn->Lock();
-        if ( !streamIn->empty() )
+        if ( This->IsStopping() )
+        {
+            streamIn->Unlock();
+            break;
+        }
+        // Reaching the next pop proves the previous original has left
+        // scope after all notifications. An exception never acknowledges it.
+        streamIn->m_RouterBusy = !streamIn->empty();
+        if ( streamIn->m_RouterBusy )
         {
             // get the packet
             packet = streamIn->front();
@@ -1038,71 +1237,184 @@ void CReflector::RouterThread(CReflector *This, CPacketStream *streamIn)
         }
         streamIn->Unlock();
 
-        // route it
+        bool failed;
         if ( packet != NULL )
         {
-            // set origin
-            packet->SetModuleId(uiModuleId);
-
-            // iterate on all protocols
-            for ( int i = 0; i < This->m_Protocols.Size(); i++ )
+            std::unique_ptr<CPacket> original(packet);
+            original->SetModuleId(uiModuleId);
+            if ( echo )
             {
-                // duplicate packet
-                CPacket *packetClone = packet->Duplicate();
+                This->RecordEcho(streamIn, std::move(original));
+                continue;
+            }
+            int i = 0;
+            uint8 failure;
+            for ( ; i < This->m_Protocols.Size(); ++i )
+            {
+                CPacket *copy;
+                try { copy = original->Duplicate(); }
+                catch ( const std::bad_alloc & )
+                {
+                    failure = CPacketStream::Duplicate;
+                    goto interrupted;
+                }
+                std::unique_ptr<CPacket> packetClone(copy);
 
-                // get protocol
                 CProtocol *protocol = This->m_Protocols.GetProtocol(i);
-
-                // if packet is header, update RPT2 according to protocol
                 if ( packetClone->IsDvHeader() )
                 {
-                    // get our callsign
                     CCallsign csRPT = protocol->GetReflectorCallsign();
                     csRPT.SetModule(This->GetStreamModule(streamIn));
-                    ((CDvHeaderPacket *)packetClone)->SetRpt2Callsign(csRPT);
+                    static_cast<CDvHeaderPacket *>(packetClone.get())->SetRpt2Callsign(csRPT);
                 }
 
-                // and push it
                 CPacketQueue *queue = protocol->GetQueue();
-                queue->push(packetClone);
+                try
+                {
+                    queue->PushOwned(std::move(packetClone));
+                }
+                catch ( const std::bad_alloc & )
+                {
+                    // deque end insertion of a pointer has no effect on failure.
+                    protocol->ReleaseQueue();
+                    failure = CPacketStream::Insert;
+                    goto interrupted;
+                }
+                catch (...)
+                {
+                    protocol->ReleaseQueue();
+                    throw;
+                }
                 protocol->ReleaseQueue();
             }
+            continue;
 
-            // done
-            delete packet;
-            packet = NULL;
+        interrupted:
+            // Only a failed allocation reaches this path. No per-frame
+            // result check or retry. The unsent clone is out of scope.
+            // Busy pins the generation even after ordinary codec release.
+            // Claim a still-active opening before unlocking. A competing
+            // claimant retains every ordinary duty, including pending cleanup.
+            const bool terminal = original->IsLastPacket();
+            original.reset();
+            streamIn->Lock();
+            auto &loss = streamIn->m_Loss;
+            loss.Note(CPacketStream::Cause::Transfer);
+            loss.flags |= failure;
+            loss.firstMissing = static_cast<uint8>(i);
+            if ( terminal ) loss.terminal |= CPacketStream::Partial;
+            streamIn->m_DrainSealed = true;
+            streamIn->m_RouterBusy = false;
+            const auto opening = streamIn->ReservationLocked();
+            const bool won = opening && streamIn->TryBeginClose();
+            if ( won ) streamIn->m_UnpublishedClose = streamIn->m_bHasPendingHeader;
+            streamIn->Unlock();
+            if ( won )
+            {
+                moduleIdx = This->GetModuleIndex(uiModuleId);
+                This->ClearPromoted(opening, moduleIdx);
+                draining = opening;
+                waitedMs = 0;
+            }
+            failed = true;
         }
         else
+            failed = false;
+
+        // A failed handoff stays on the existing idle path until delegation.
+        // Never pop its sealed tail, or make the claimant wait for this router.
+        do
         {
-            // Safety net: if stream is open but expired (no packets for
-            // STREAM_TIMEOUT), close it. This catches promoted late-entry
-            // streams that aren't tracked in any protocol's m_Streams.
-            //
-            // CloseStream may be a no-op if another thread (e.g. the
-            // protocol's CheckStreamsTimeout path) already grabbed the
-            // close serialisation via TryBeginClose. In that case the
-            // other thread is still draining the stream, so it stays
-            // IsOpen() && IsExpired() until that drain completes — if
-            // we logged unconditionally and skipped the sleep we'd burn
-            // a CPU spinning on the same orphan. Only log when we
-            // actually performed the close, and always sleep so the
-            // loop can't spin regardless of outcome.
+            // Expired promoted streams may have no protocol-side claimant.
             streamIn->Lock();
+            const auto reservation = streamIn->ReservationLocked();
             bool orphaned = streamIn->IsOpen() && streamIn->IsExpired();
-            streamIn->Unlock();
-            if ( orphaned )
+            const bool retiring = streamIn->AwaitingRouterLocked();
+            const auto flags = streamIn->m_Loss.flags;
+            if ( (flags & CPacketStream::ReleaseFailed) && !(flags & CPacketStream::Reported) )
             {
-                if ( This->CloseStream(streamIn) )
+                CPacketStream::Summary retained;
+                streamIn->SnapshotLocked(retained, false);
+                streamIn->Unlock();
+                retained.Print(uiModuleId, "retained", This->m_Protocols.Size());
+            }
+            else if ( retiring )
+            {
+                CPacketStream::Summary summary;
+                const auto generation = streamIn->m_Generation;
+                // With publication sealed and the worker released, only this
+                // router owns a failed tail. Never delete it under Clients.
+                if ( !This->IsStopping() && streamIn->m_Loss.FailedTransfer() )
+                    streamIn->SnapshotLocked(summary, true);
+                streamIn->Unlock();
+                bool ready = false;
+                // Only this module router consumes the FIFO. Its previous
+                // original and every unsent clone are out of scope here.
+                // Recheck because publication could race the first empty pop
+                // before the closer delegated retirement.
+                const int idx = This->GetModuleIndex(uiModuleId);
+                This->GetClients();
+                try
                 {
-                    std::cout << "Router: closed expired stream on module " << (char)uiModuleId << std::endl;
+                    std::lock_guard<std::mutex> pending(This->m_PendingMutex[idx]);
+                    streamIn->Lock();
+                    ready = !This->IsStopping() && !streamIn->IsOpen() &&
+                            streamIn->AwaitingRouterLocked() && !streamIn->m_RouterBusy &&
+                            streamIn->m_Generation == generation && streamIn->empty();
+                    if ( ready )
+                    {
+                        streamIn->SnapshotLocked(summary, false);
+                        streamIn->FinishRetirementLocked();
+                        failed = false;
+                    }
+                    streamIn->Unlock();
+                    if ( ready ) This->PromotePendingEntry(idx);
+                }
+                catch (...)
+                {
+                    This->ReleaseClients();
+                    throw;
+                }
+                This->ReleaseClients();
+                summary.Print(uiModuleId, ready ? "retired" : "shutdown-pending", This->m_Protocols.Size());
+            }
+            else
+            {
+                streamIn->Unlock();
+                if ( !draining && orphaned )
+                {
+                    moduleIdx = This->BeginDrain(reservation, true, nullptr);
+                    if ( moduleIdx >= 0 )
+                    {
+                        draining = reservation;
+                        waitedMs = 0;
+                    }
+                }
+                if ( draining )
+                {
+                    const auto result = This->AdvanceDrain(draining, moduleIdx, waitedMs, true);
+                    if ( result == CloseProgress::Waiting ) continue;
+                    draining = CStreamReservation();
+                    if ( failed && result == CloseProgress::RetirementPending ) continue;
+                    if ( result == CloseProgress::Finished )
+                        std::cout << "Router: closed expired stream on module " << (char)uiModuleId << std::endl;
                 }
             }
-            // wait a bit (always — even after a close, to keep this
-            // loop from busy-waiting on a stream another thread is
-            // draining)
-            CTimePoint::TaskSleepFor(10);
-        }
+            if ( !This->IsStopping() ) CTimePoint::TaskSleepFor(10);
+        } while ( failed && !This->IsStopping() );
+
+        // Only after the slot has settled. Playback runs in the protocol TX task.
+        if ( echo && !This->IsStopping() )
+            This->CompleteEcho(streamIn);
     }
+
+    // No new pop on shutdown. Settle the last successful fan-out and
+    // finish any ordinary claim exactly as the synchronous closer would.
+    streamIn->Lock();
+    streamIn->m_RouterBusy = false;
+    streamIn->Unlock();
+    if ( draining )
+        This->AdvanceDrain(draining, moduleIdx, waitedMs, false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -1571,7 +1883,7 @@ void CReflector::JsonReportThread(CReflector *This)
     if ( Socket.Open(g_Config.GetPort("JSON_PORT"), BindIp) )
     {
         // and loop
-        while ( !This->m_bStopThreads )
+        while ( !This->IsStopping() )
         {
             // any command ?
             if ( Socket.Receive(&Buffer, &Ip, 50) != -1 )

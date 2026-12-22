@@ -4,6 +4,8 @@
 //
 //  Created by Jean-Luc Deltombe (LX3JL) on 13/04/2017.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 //
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
@@ -51,7 +53,7 @@ public:
 
     // initialization
     bool Init(void);
-    void Close(void);
+    bool Close(CPacketStream *slots, size_t count);
 
     // AMBEd's IP or hostname from xlxd.ini, looked up when it changes.
     // Called from the main thread only, at start-up and after each reload.
@@ -65,8 +67,9 @@ public:
     bool IsConnected(void) const        { return m_bConnected.load(); }
     
     // manage streams
-    CCodecStream *GetStream(CPacketStream *, uint8);
-    void ReleaseStream(CCodecStream *);
+    CCodecStream *GetStream(CStreamReservation, uint8);
+    // Consume a claim only after proving both membership and opening.
+    bool ReleaseStream(CCodecStream *&, CStreamReservation, bool notify = true);
     
     // task
     static void Thread(CTranscoder *);

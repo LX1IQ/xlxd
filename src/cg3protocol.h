@@ -5,6 +5,8 @@
 //  Created by Marius Petrescu (YO2LOJ) on 03/06/2019.
 //  Copyright © 2019 Marius Petrescu (YO2LOJ). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -26,6 +28,7 @@
 #define cg3protocol_h
 
 #include <string>
+#include <array>
 #include "ctimepoint.h"
 #include "cprotocol.h"
 #include "cdvheaderpacket.h"
@@ -70,7 +73,8 @@ public:
         m_LastModTime(0),
         m_pPresenceThread(nullptr),
         m_pConfigThread(nullptr),
-        m_pIcmpThread(nullptr) {}
+        m_pIcmpThread(nullptr),
+        m_StreamOwner() {}
     
     // destructor
     virtual ~CG3Protocol() {};
@@ -139,6 +143,19 @@ protected:
     uint32              m_GwAddress;
     std::string         m_Modules;
     time_t              m_LastModTime;
+
+    // Sender of the last stream header seen on each module, taken from the
+    // header origin stamped by CPacketStream::Open. The frames and the ending
+    // of that stream are not sent back to that terminal, also after the
+    // stream has closed and its master flag is cleared.
+    // Used only by HandleQueue (G3 task thread), so no lock is needed.
+    struct CG3StreamOwner
+    {
+        uint32  addr;       // IPv4 address of the sending terminal, network order
+        uint16  sid;        // stream ID of that header
+        bool    valid;      // the header came from a G3 terminal
+    };
+    std::array<CG3StreamOwner, NB_OF_MODULES> m_StreamOwner;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////

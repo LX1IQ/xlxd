@@ -4,6 +4,8 @@
 //
 //  Created by Jean-Luc Deltombe (LX3JL) on 01/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 //
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
@@ -71,7 +73,7 @@ bool CProtocols::Init(void)
 {
     bool ok = true;
     
-    m_Mutex.lock();
+    std::lock_guard<std::mutex> lock(m_Mutex);
     {
         // create and initialize DEXTRA
         delete m_Protocols[0];
@@ -132,8 +134,14 @@ bool CProtocols::Init(void)
         delete m_Protocols[11];
         m_Protocols[11] = new CP25Protocol;
         ok &= m_Protocols[11]->Init();
+
+        // no protocol thread runs before all are ready, and none if one failed
+        for ( size_t i = 0; ok && (i < m_Protocols.size()); i++ )
+        {
+            m_Protocols[i]->StartThreads();
+        }
     }
-    m_Mutex.unlock();
+
    
     // done
     return ok;
@@ -141,12 +149,21 @@ bool CProtocols::Init(void)
 
 void CProtocols::Close(void)
 {
-    m_Mutex.lock();
+    // Single coordinator, after Init has unwound and routers have joined.
+    // The collection is stable through Close. Never hold its lock over joins.
+    std::exception_ptr failure;
+    for ( auto *protocol : m_Protocols )
     {
-        for ( int i = 0; i < m_Protocols.size(); i++ )
+        if ( !protocol ) continue;
+        try
         {
-            m_Protocols[i]->Close();
+            protocol->Close();
+        }
+        catch (...)
+        {
+            // Other handlers still own independent ordinary close work.
+            if ( !failure ) failure = std::current_exception();
         }
     }
-    m_Mutex.unlock();
+    if ( failure ) std::rethrow_exception(failure);
 }

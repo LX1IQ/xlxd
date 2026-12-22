@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 28/11/2025.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -34,6 +36,22 @@
 // Codec2 3200bps silence (encoded from 160 zero PCM samples)
 static const uint8 M17_CODEC2_SILENCE[8] = { 0xC0, 0x00, 0x6A, 0x43, 0x9C, 0xE4, 0x21, 0x08 };
 
+// The M17 broadcast address 0xFFFFFFFFFFFF (valid only as a destination) is
+// decoded as "ALL" carrying this suffix. Base-40 decoding never sets a suffix,
+// so an ordinary base-40 "ALL" stays distinct and is re-encoded as text.
+// The suffix is not part of the 8-byte D-Star UR field, so other protocols
+// and native XLX interlinks keep seeing plain "ALL".
+static const char M17_BROADCAST_MARK = '@';
+
+static bool IsM17Broadcast(const CCallsign &Callsign)
+{
+    uint8 suffix[CALLSUFFIX_LEN];
+    char cs[CALLSIGN_LEN + 1] = { 0 };
+    Callsign.GetSuffix(suffix);
+    Callsign.GetCallsignString(cs);
+    return (suffix[0] == M17_BROADCAST_MARK) && (::strcmp(cs, "ALL") == 0);
+}
+
 // Note: Software transcoding removed - M17 <-> AMBE transcoding will be
 // handled by ambed when Codec2 support is added there
 
@@ -62,13 +80,25 @@ void CM17Protocol::Close(void)
     // notify all connected M17 clients that the reflector is shutting down
     // so they disconnect immediately rather than waiting for keepalive timeout
     CClients *clients = g_Reflector.GetClients();
-    int index = -1;
-    CClient *client = NULL;
-    while ( (client = clients->FindNextClient(PROTOCOL_M17, &index)) != NULL )
+    try
     {
-        CBuffer disconnect;
-        EncodeDisconnectPacket(&disconnect, client->GetReflectorModule());
-        m_Socket.Send(disconnect, client->GetIp());
+        int index = -1;
+        CClient *client = NULL;
+        while ( (client = clients->FindNextClient(PROTOCOL_M17, &index)) != NULL )
+        {
+            CBuffer disconnect;
+            EncodeDisconnectPacket(&disconnect, client->GetReflectorModule());
+            m_Socket.Send(disconnect, client->GetIp());
+        }
+    }
+    catch (...)
+    {
+        // Notification failure alone cannot justify failed-start process
+        // loss. Always settle the worker before returning from Close.
+        g_Reflector.ReleaseClients();
+        std::cerr << "M17 disconnect notification incomplete" << std::endl;
+        CProtocol::Close();
+        return;
     }
     g_Reflector.ReleaseClients();
 
@@ -124,10 +154,10 @@ void CM17Protocol::RxTask(void)
 
             // Some M17 clients send the EOT with a byte-swapped stream ID.
             // If the stream ID doesn't match an active stream, try swapped.
-            if ( GetStream(streamId, &Ip) == NULL )
+            if ( !GetStream(streamId, &Ip) )
             {
                 uint16 swappedId = (uint16)(((streamId >> 8) & 0xFF) | ((streamId & 0xFF) << 8));
-                if ( GetStream(swappedId, &Ip) != NULL )
+                if ( GetStream(swappedId, &Ip) )
                 {
                     streamId = swappedId;
                 }
@@ -374,8 +404,8 @@ bool CM17Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     }
 
     // find the stream (match on both StreamId and IP to avoid false matches)
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         // first find this client
@@ -395,7 +425,8 @@ bool CM17Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
                 char savedModule = client->GetReflectorModule();
 
                 // try to open the stream
-                if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+                stream = g_Reflector.OpenStream(Header, client);
+                if ( stream )
                 {
                     m_Streams.push_back(stream);
                     newstream = true;
@@ -403,18 +434,14 @@ bool CM17Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
                     std::cout << "M17 stream opened for " << myCs
                               << " on module " << savedModule << std::endl;
 
-                    // update cache (slot lock protects against TX thread reads)
-                    int iModId = g_Reflector.GetModuleIndex(savedModule);
-                    if ( iModId >= 0 && iModId < NB_OF_MODULES )
-                    {
-                        std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-                        m_StreamsCache[iModId].m_dvHeader = CDvHeaderPacket(myCs, CCallsign("CQCQCQ"), rpt1Cs, rpt2Cs, 0, 0);
-                    }
+                    // The cached header is left alone here: the previous
+                    // transmission may still be queued. HandleQueue stores
+                    // ours when its header is consumed.
 
                     g_Reflector.GetUsers()->Hearing(myCs, rpt1Cs, rpt2Cs);
                     g_Reflector.ReleaseUsers();
                 }
-                else if ( g_Reflector.TryLateEntry(Header, client) )
+                else if ( Header != NULL && g_Reflector.TryLateEntry(Header, client) )
                 {
                     Header = NULL;
                 }
@@ -434,7 +461,7 @@ bool CM17Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     {
         // stream already open
         // skip packet, but tickle the stream
-        stream->Tickle();
+        stream->Tickle(stream);
         // and delete packet
         delete Header;
     }
@@ -471,7 +498,9 @@ void CM17Protocol::RefreshClientCache(int iModId)
     CClient *client = NULL;
     while ( (client = clients->FindNextClient(PROTOCOL_M17, &index)) != NULL )
     {
-        if ( !client->IsAMaster() && (client->GetReflectorModule() == moduleId) )
+        // The active talker stays listed: the send loops exclude the sender of
+        // each packet, and the talker must hear a reply right after it stops.
+        if ( client->GetReflectorModule() == moduleId )
         {
             freshIps.push_back(client->GetIp());
         }
@@ -485,7 +514,7 @@ void CM17Protocol::RefreshClientCache(int iModId)
     m_ClientCache[iModId].m_bInitialized = true;
 }
 
-void CM17Protocol::SendToModuleClients(int iModId, const CBuffer &buffer, uint16 streamId, bool hasOwner, const CIp &ownerIp)
+void CM17Protocol::SendToModuleClients(int iModId, const CBuffer &buffer, uint16 streamId, bool hasOwner, const CIp &ownerIp, const CIp *sender)
 {
     // bounds check
     if ( iModId < 0 || iModId >= NB_OF_MODULES )
@@ -498,7 +527,7 @@ void CM17Protocol::SendToModuleClients(int iModId, const CBuffer &buffer, uint16
     std::lock_guard<std::mutex> lock(m_ClientCache[iModId].m_Mutex);
     for ( const auto &ip : m_ClientCache[iModId].m_ClientIps )
     {
-        if ( hasOwner && ownerIp == ip )
+        if ( (hasOwner && ownerIp == ip) || (sender && *sender == ip) )
         {
             continue;
         }
@@ -569,11 +598,26 @@ void CM17Protocol::SendSyntheticEOT(int iModId)
     uint8 tag[] = { 'M','1','7',' ' };
 
     CBuffer buffer;
+    uint16 endedSid;
+    bool hasOwner;
+    CIp ownerIp;
+    CIp senderIp;
+    const CIp *sender = NULL;   // set only on a same-SID collision
     {
         std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
 
         if ( !m_StreamsCache[iModId].m_bStreamActive || m_StreamsCache[iModId].m_uiOutboundStreamId == 0 )
             return;
+
+        // same exclusion as the voice frames of the transmission being ended
+        endedSid = m_StreamsCache[iModId].m_uiInternalStreamId;
+        hasOwner = m_StreamsCache[iModId].m_Owner != CM17StreamCacheItem::None;
+        ownerIp = m_StreamsCache[iModId].m_OwnerIp;
+        if ( m_StreamsCache[iModId].m_Owner == CM17StreamCacheItem::Collision )
+        {
+            *senderIp.GetSockAddr() = m_StreamsCache[iModId].m_dvHeader.GetOrigin().endpoint;
+            sender = &senderIp;
+        }
 
         buffer.Set(tag, sizeof(tag));
 
@@ -617,18 +661,9 @@ void CM17Protocol::SendSyntheticEOT(int iModId)
         m_StreamsCache[iModId].m_uiFrameSequence = 0;
     } // slot lock released before network I/O
 
-    // send to ALL clients on this module — no owner exclusion
-    // (every M17 client needs the EOT to close their stream state machine)
-    RefreshClientCache(iModId);
-    std::vector<CIp> localIps;
-    {
-        std::lock_guard<std::mutex> lock(m_ClientCache[iModId].m_Mutex);
-        localIps = m_ClientCache[iModId].m_ClientIps;
-    }
-    for ( const CIp &ip : localIps )
-    {
-        m_Socket.SendVoice(buffer, ip);
-    }
+    // send to every client that received this transmission
+    // (each listener needs the EOT to close its stream state machine)
+    SendToModuleClients(iModId, buffer, endedSid, hasOwner, ownerIp, sender);
 
     // Also push a CDvLastFramePacket into the reflector stream so the router
     // distributes it to all other protocols (DCS, DExtra, etc.). Without this,
@@ -638,16 +673,22 @@ void CM17Protocol::SendSyntheticEOT(int iModId)
     CPacketStream *stream = g_Reflector.GetStream(moduleChar);
     if ( stream != NULL )
     {
-        // Read the internal stream ID under the slot lock (already released above)
+        // Read the internal stream ID and the generation that sent the cached
+        // header under the slot lock (already released above). A successor can
+        // reuse the stream ID, but never the generation.
         uint16 internalSid;
+        uint64_t generation;
         {
             std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
             internalSid = m_StreamsCache[iModId].m_uiInternalStreamId;
+            generation = m_StreamsCache[iModId].m_dvHeader.GetOrigin().generation;
         }
 
         CDvLastFramePacket *lastFrame = new CDvLastFramePacket(CODEC2_SILENCE_FRAME, internalSid, 0);
         stream->Lock();
-        if ( stream->IsOpen() && stream->GetStreamId() == internalSid )
+        if ( !g_Reflector.IsStopping() && stream->IsOpen() && stream->PublicationOpenLocked() &&
+             stream->GetStreamId() == internalSid &&
+             stream->ReservationLocked().generation == generation )
         {
             stream->push(lastFrame);  // push directly to stream queue (bypass codec)
         }
@@ -705,11 +746,19 @@ void CM17Protocol::HandleQueue(void)
         CBuffer buffer;
         bool hasOwner;
         CIp ownerIp;
+        CIp senderIp;
+        const CIp *sender = NULL;   // set only on a same-SID collision
         {
             std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
             // snapshot owner exclusion fields for send loop
-            hasOwner = m_StreamsCache[iModId].m_bHasOwner;
+            // (headers send nothing here, so the cached transmission's apply)
+            hasOwner = m_StreamsCache[iModId].m_Owner != CM17StreamCacheItem::None;
             ownerIp = m_StreamsCache[iModId].m_OwnerIp;
+            if ( m_StreamsCache[iModId].m_Owner == CM17StreamCacheItem::Collision )
+            {
+                *senderIp.GetSockAddr() = m_StreamsCache[iModId].m_dvHeader.GetOrigin().endpoint;
+                sender = &senderIp;
+            }
 
             // check if it's header
             if ( packet->IsDvHeader() )
@@ -726,7 +775,11 @@ void CM17Protocol::HandleQueue(void)
                 m_StreamsCache[iModId].ResetStats();
 
                 // capture owner IP — lock order: slot mutex → stream lock
-                m_StreamsCache[iModId].m_bHasOwner = false;
+                auto &cache = m_StreamsCache[iModId];
+                const auto &origin = cache.m_dvHeader.GetOrigin();
+                const bool stamped = origin.hasOwner && origin.generation &&
+                    origin.module == packet->GetModuleId() && origin.streamId == packet->GetStreamId();
+                cache.m_Owner = CM17StreamCacheItem::None;
                 char moduleChar = (char)('A' + iModId);
                 CPacketStream *stream = g_Reflector.GetStream(moduleChar);
                 if ( stream != NULL )
@@ -737,11 +790,22 @@ void CM17Protocol::HandleQueue(void)
                         const CIp *ownerIp = stream->GetOwnerIp();
                         if ( ownerIp != NULL )
                         {
-                            m_StreamsCache[iModId].m_OwnerIp = *ownerIp;
-                            m_StreamsCache[iModId].m_bHasOwner = true;
+                            cache.m_OwnerIp = *ownerIp;
+                            cache.m_Owner = CM17StreamCacheItem::Live;
+                            // A successor reused this SID before our header was
+                            // consumed. Exclude both it and the stamped sender.
+                            if ( stamped && stream->ReservationLocked().generation != origin.generation &&
+                                 !(*ownerIp == CIp(&origin.endpoint)) )
+                                cache.m_Owner = CM17StreamCacheItem::Collision;
                         }
                     }
                     stream->Unlock();
+                }
+                if ( stamped && cache.m_Owner == CM17StreamCacheItem::None )
+                {
+                    // The opening has retired. Still never send it to its sender.
+                    *cache.m_OwnerIp.GetSockAddr() = origin.endpoint;
+                    cache.m_Owner = CM17StreamCacheItem::SenderOnly;
                 }
             }
             // check if it's a last frame
@@ -814,7 +878,7 @@ void CM17Protocol::HandleQueue(void)
         // send it (no slot lock held)
         if ( buffer.size() > 0 )
         {
-            SendToModuleClients(iModId, buffer, packet->GetStreamId(), hasOwner, ownerIp);
+            SendToModuleClients(iModId, buffer, packet->GetStreamId(), hasOwner, ownerIp, sender);
         }
 
         // done
@@ -971,7 +1035,10 @@ bool CM17Protocol::IsValidDvHeaderPacket(const CBuffer &Buffer, CDvHeaderPacket 
                 // Destination can be reflector (M17-XXX) or broadcast (ALL)
                 bool dstValid = dstOk || IsValidM17Destination(csDest);
 
-                if ( srcOk && dstValid )
+                // Broadcast is valid only as a destination: reject it as a
+                // source here, independently of callsign validation and of
+                // the gatekeeper
+                if ( srcOk && !IsM17Broadcast(csSource) && dstValid )
                 {
                     // build header
                     // RPT1 uses caller's callsign + 'B' — D-Star hotspot convention.
@@ -1412,6 +1479,13 @@ void CM17Protocol::AppendCrc(CBuffer *Buffer) const
 
 void CM17Protocol::EncodeCallsign(const CCallsign &Callsign, uint8 *encoded) const
 {
+    // broadcast keeps its wire value
+    if ( IsM17Broadcast(Callsign) )
+    {
+        ::memset(encoded, 0xFF, 6);
+        return;
+    }
+
     char cs[10];
     ::memset(cs, 0, sizeof(cs));
 
@@ -1453,6 +1527,8 @@ bool CM17Protocol::DecodeCallsign(const uint8 *encoded, CCallsign *callsign) con
     {
         // Broadcast address (@ALL)
         callsign->SetCallsign("ALL");
+        const char mark[2] = { M17_BROADCAST_MARK, 0 };
+        callsign->SetSuffix(mark);
         return true;  // Valid special address
     }
     else if ( val == 0 )

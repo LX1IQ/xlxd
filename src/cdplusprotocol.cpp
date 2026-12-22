@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -581,8 +580,8 @@ bool CDplusProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     }
 
     // find the stream (match on both StreamId and IP to avoid false matches)
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         CCallsign via(Header->GetRpt1Callsign());
@@ -639,14 +638,15 @@ bool CDplusProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
                 myCallsign = Header->GetMyCallsign();
                 rpt2Callsign = Header->GetRpt2Callsign();
                 // and try to open the stream
-                if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+                stream = g_Reflector.OpenStream(Header, client);
+                if ( stream )
                 {
                     // keep the handle — Header ownership transferred to stream
                     m_Streams.push_back(stream);
                     newstream = true;
                     Header = NULL;
                 }
-                else if ( TryNativeLateEntry(Header, client) )
+                else if ( Header != NULL && TryNativeLateEntry(Header, client) )
                 {
                     Header = NULL;  // ownership transferred
                 }
@@ -677,7 +677,7 @@ bool CDplusProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     {
         // stream already open
         // skip packet, but tickle the stream
-        stream->Tickle();
+        stream->Tickle(stream);
         // and delete packet
         delete Header;
     }
@@ -766,8 +766,10 @@ void CDplusProtocol::RefreshClientCache(int iModId)
     CClient *client = NULL;
     while ( (client = clients->FindNextClient(PROTOCOL_DPLUS, &index)) != NULL )
     {
-        // cache non-master, non-peer clients on this module
-        if ( !client->IsAMaster() && !client->IsPeer() && (client->GetReflectorModule() == moduleChar) )
+        // cache non-peer clients on this module
+        // The active talker stays listed: the send loops exclude the sender of
+        // each packet, and the talker must hear a reply right after it stops.
+        if ( !client->IsPeer() && (client->GetReflectorModule() == moduleChar) )
         {
             CDplusClient *dplusClient = static_cast<CDplusClient *>(client);
             CDplusCachedClient cached;
@@ -829,7 +831,7 @@ bool CDplusProtocol::IsEchoOfOutboundStream(uint16 streamId, const CIp &ip)
     for ( int i = 0; i < NB_OF_MODULES; i++ )
     {
         std::lock_guard<std::mutex> lock(m_StreamsCache[i].m_Mutex);
-        if ( m_StreamsCache[i].m_bHasOwner &&
+        if ( m_StreamsCache[i].m_Owner >= CDPlusStreamCacheItem::Live &&
              m_StreamsCache[i].m_uiOutboundStreamId != 0 &&
              m_StreamsCache[i].m_uiOutboundStreamId == streamId &&
              !(m_StreamsCache[i].m_OwnerIp == ip) )
@@ -879,6 +881,8 @@ void CDplusProtocol::HandleQueue(void)
         // update cache and snapshot owner under slot lock
         bool hasOwner;
         CIp ownerIp;
+        CIp senderIp;
+        const CIp *sender = NULL;   // set only on a same-SID collision
         CDvHeaderPacket cachedHeader;
         uint8 seqCounter;
         {
@@ -889,7 +893,12 @@ void CDplusProtocol::HandleQueue(void)
                 m_StreamsCache[iModId].m_dvHeader = CDvHeaderPacket((const CDvHeaderPacket &)*packet);
                 m_StreamsCache[iModId].m_iSeqCounter = 0;
                 m_StreamsCache[iModId].m_uiOutboundStreamId = packet->GetStreamId();
-                m_StreamsCache[iModId].m_bHasOwner = false;
+                auto &cache = m_StreamsCache[iModId];
+                const auto &origin = cache.m_dvHeader.GetOrigin();
+                const bool stamped = origin.hasOwner && origin.generation &&
+                    origin.module == packet->GetModuleId() && origin.streamId == packet->GetStreamId();
+                cache.m_Owner = CDPlusStreamCacheItem::None;
+                // Keep the historical same-SID lookup for RX and unstamped inputs.
                 CPacketStream *ownerStream = g_Reflector.GetStream(packet->GetModuleId());
                 if ( ownerStream != NULL )
                 {
@@ -899,18 +908,34 @@ void CDplusProtocol::HandleQueue(void)
                         const CIp *oip = ownerStream->GetOwnerIp();
                         if ( oip != NULL )
                         {
-                            m_StreamsCache[iModId].m_OwnerIp = *oip;
-                            m_StreamsCache[iModId].m_bHasOwner = true;
+                            cache.m_OwnerIp = *oip;
+                            cache.m_Owner = CDPlusStreamCacheItem::Live;
+                            // A successor reused this SID before our header was
+                            // consumed. Exclude both it and the stamped sender.
+                            if ( stamped && ownerStream->ReservationLocked().generation != origin.generation &&
+                                 !(*oip == CIp(&origin.endpoint)) )
+                                cache.m_Owner = CDPlusStreamCacheItem::Collision;
                         }
                     }
                     ownerStream->Unlock();
                 }
+                if ( stamped && cache.m_Owner == CDPlusStreamCacheItem::None )
+                {
+                    // The opening has retired. Still never send it to its sender.
+                    *cache.m_OwnerIp.GetSockAddr() = origin.endpoint;
+                    cache.m_Owner = CDPlusStreamCacheItem::SenderOnly;
+                }
             }
 
             // snapshot for send loops
-            hasOwner = m_StreamsCache[iModId].m_bHasOwner;
+            hasOwner = m_StreamsCache[iModId].m_Owner != CDPlusStreamCacheItem::None;
             ownerIp = m_StreamsCache[iModId].m_OwnerIp;
             cachedHeader = m_StreamsCache[iModId].m_dvHeader;
+            if ( m_StreamsCache[iModId].m_Owner == CDPlusStreamCacheItem::Collision )
+            {
+                *senderIp.GetSockAddr() = cachedHeader.GetOrigin().endpoint;
+                sender = &senderIp;
+            }
             seqCounter = m_StreamsCache[iModId].m_iSeqCounter;
 
             // increment seq counter for frames
@@ -929,7 +954,7 @@ void CDplusProtocol::HandleQueue(void)
         {
             for ( const CDplusCachedClient &client : m_ClientCache[iModId].m_Clients )
             {
-                if ( hasOwner && ownerIp == client.m_Ip )
+                if ( (hasOwner && ownerIp == client.m_Ip) || (sender && *sender == client.m_Ip) )
                     continue;
                 SendDvHeaderCached((CDvHeaderPacket *)packet, client);
             }
@@ -946,7 +971,7 @@ void CDplusProtocol::HandleQueue(void)
                     continue;
                 CIp peerIp = dplusPeer->GetIp();
                 peerIp.SetPort(htons(dplusPeer->GetPort()));
-                if ( hasOwner && ownerIp == peerIp )
+                if ( (hasOwner && ownerIp == peerIp) || (sender && *sender == peerIp) )
                     continue;
 
                 CDvHeaderPacket peerHeader((const CDvHeaderPacket &)*packet);
@@ -967,7 +992,7 @@ void CDplusProtocol::HandleQueue(void)
             {
                 for ( const CDplusCachedClient &client : m_ClientCache[iModId].m_Clients )
                 {
-                    if ( hasOwner && ownerIp == client.m_Ip )
+                    if ( (hasOwner && ownerIp == client.m_Ip) || (sender && *sender == client.m_Ip) )
                         continue;
 
                     m_Socket.SendVoice(buffer, client.m_Ip);
@@ -991,7 +1016,7 @@ void CDplusProtocol::HandleQueue(void)
                         continue;
                     CIp peerIp2 = dplusPeer->GetIp();
                     peerIp2.SetPort(htons(dplusPeer->GetPort()));
-                    if ( hasOwner && ownerIp == peerIp2 )
+                    if ( (hasOwner && ownerIp == peerIp2) || (sender && *sender == peerIp2) )
                         continue;
 
                     m_Socket.SendVoice(buffer, dplusPeer->GetIp(), dplusPeer->GetPort());

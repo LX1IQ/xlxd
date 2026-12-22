@@ -6,8 +6,8 @@
 //  Copyright © 2016 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //  Copyright 2026 Andy Taylor (MW0MWZ)
 //
-//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
-//  Maintenance and further development of XLX.
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 //
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
@@ -77,6 +77,7 @@ public:
     
     // clients access
     int     GetNbClients(void) const                    { return (int)m_Clients.size(); }
+    void    ForgetClientAt(int i)                       { m_Clients.erase(m_Clients.begin()+i); }
     void    ClearClients(void)                          { m_Clients.clear(); }
     void    AddClient(CClient *client)                  { m_Clients.push_back(client); }
     CClient *GetClient(int);

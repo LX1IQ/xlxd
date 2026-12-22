@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 31/01/2016.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -339,6 +341,8 @@ bool CPeerCallsignList::LoadFromFile(const char *filename)
         // close file
         file.close();
 
+        CheckSecondPaths();
+
         // keep file path
         m_Filename = filename;
 
@@ -356,6 +360,108 @@ bool CPeerCallsignList::LoadFromFile(const char *filename)
     }
 
     return ok;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////
+// second paths
+
+// Port on which an XLX reflector itself answers this kind of external entry.
+// 0: an external entry without such a port, -1: a native XLX entry.
+static int GetExternalPort(const char *cs)
+{
+    const bool digit = (cs[0] != '\0') && (cs[1] != '\0') && (cs[2] != '\0') && ::isdigit((unsigned char)cs[3]);
+
+    if ( ::strncmp(cs, "XRF", 3) == 0 && digit ) return DEXTRA_PORT;
+    if ( ::strncmp(cs, "REF", 3) == 0 && digit ) return DPLUS_PORT;
+    if ( ::strncmp(cs, "DCS", 3) == 0 && digit ) return DCS_PORT;
+    if ( ::strncmp(cs, "P25", 3) == 0 && digit ) return 0;
+    if ( ::strncmp(cs, "YSF", 3) == 0 ) return 0;
+    if ( ::strncmp(cs, "NX", 2) == 0 && ::isdigit((unsigned char)cs[2]) ) return 0;
+    return -1;
+}
+
+// The source port is not compared because NAT may change it.
+const CCallsignListItem *CPeerCallsignList::FindNativePeer(const CCallsign &callsign, const CIp &ip) const
+{
+    for ( size_t i = 0; i < size(); i++ )
+    {
+        const CCallsignListItem &item = data()[i];
+        char cs[CALLSIGN_LEN + 1];
+        item.GetCallsign().GetCallsignString(cs);
+        if ( item.HasSameCallsign(callsign) && (GetExternalPort(cs) < 0) && (item.GetIp().GetAddr() == ip.GetAddr()) )
+        {
+            return &item;
+        }
+    }
+    return NULL;
+}
+
+// The file may have been reloaded during the lookup, so callsign and host
+// must still match.
+void CPeerCallsignList::UpdateIp(const CCallsignListItem &resolved)
+{
+    for ( size_t i = 0; i < size(); i++ )
+    {
+        CCallsignListItem &item = data()[i];
+        if ( item.HasSameCallsign(resolved.GetCallsign()) && (::strcmp(item.GetUrl(), resolved.GetUrl()) == 0) )
+        {
+            item.SetIp(resolved.GetIp());
+        }
+    }
+}
+
+// Caller holds the list lock. Refuses an XRF, REF or DCS entry only if host,
+// standard port and reflector number all identify a native XLX peer and one of
+// its two modules is shared with that peer. Weaker evidence gives a warning.
+void CPeerCallsignList::CheckSecondPaths(void)
+{
+    for ( size_t i = 0; i < size(); )
+    {
+        CCallsignListItem &item = data()[i];
+        char cs[CALLSIGN_LEN + 1];
+        item.GetCallsign().GetCallsignString(cs);
+        const int port = GetExternalPort(cs);
+        const uint32 addr = item.GetIp().GetAddr();     // 0 or INADDR_NONE: not resolved
+        bool refused = false;
+
+        for ( size_t j = 0; (port >= 0) && (j < size()) && !refused; j++ )
+        {
+            CCallsignListItem &native = data()[j];
+            char xlx[CALLSIGN_LEN + 1];
+            native.GetCallsign().GetCallsignString(xlx);
+            if ( GetExternalPort(xlx) >= 0 )
+            {
+                continue;
+            }
+
+            const bool host = (::strcasecmp(item.GetUrl(), native.GetUrl()) == 0) ||
+                              ((addr != 0) && (addr != INADDR_NONE) && (addr == native.GetIp().GetAddr()));
+            const bool number = (port > 0) && (::strncmp(xlx, "XLX", 3) == 0) && (::strcmp(cs + 3, xlx + 3) == 0);
+            const bool shared = native.HasModuleListed(item.GetLocalModule()) || native.HasModuleListed(item.GetRemoteModule());
+
+            if ( host && number && shared && (item.GetPort() == port) )
+            {
+                refused = true;
+                std::cout << "Gatekeeper: " << cs << " " << item.GetModules() << " refused - second path to native XLX peer "
+                          << xlx << " " << native.GetModules() << std::endl;
+            }
+            else if ( host || number )
+            {
+                std::cout << "Gatekeeper: warning - " << cs << " " << item.GetModules() << " has the same "
+                          << (host ? "host" : "number") << " as native XLX peer " << xlx << " " << native.GetModules()
+                          << " - keep only one entry if both are the same reflector" << std::endl;
+            }
+        }
+
+        if ( refused )
+        {
+            erase(begin() + i);
+        }
+        else
+        {
+            i++;
+        }
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////

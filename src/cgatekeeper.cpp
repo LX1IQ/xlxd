@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 07/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -37,7 +40,6 @@ CGateKeeper g_GateKeeper;
 
 CGateKeeper::CGateKeeper()
 {
-    m_bStopThread = false;
     m_pThread = NULL;
 }
 
@@ -46,13 +48,7 @@ CGateKeeper::CGateKeeper()
 
 CGateKeeper::~CGateKeeper()
 {
-    // kill threads
-    m_bStopThread = true;
-    if ( m_pThread != NULL )
-    {
-        m_pThread->join();
-        delete m_pThread;
-    }
+    Close();
 }
 
 
@@ -67,8 +63,6 @@ bool CGateKeeper::Init(void)
     m_NodeBlackList.LoadFromFile(g_Config.GetPath("BLACKLIST_PATH"));
     m_PeerList.LoadFromFile(g_Config.GetPath("INTERLINK_PATH"));
     
-    // reset stop flag
-    m_bStopThread = false;
     
     // start  thread;
     m_pThread = new std::thread(CGateKeeper::Thread, this);
@@ -78,7 +72,7 @@ bool CGateKeeper::Init(void)
 
 void CGateKeeper::Close(void)
 {
-    m_bStopThread = true;
+    RequestStop();
     if ( m_pThread != NULL )
     {
         m_pThread->join();
@@ -231,21 +225,19 @@ bool CGateKeeper::MayTransmit(const CCallsign &callsign, const CIp &ip, int prot
 
 void CGateKeeper::Thread(CGateKeeper *This)
 {
-    while ( !This->m_bStopThread )
+    while ( !This->m_Stop.Wait(std::chrono::milliseconds(30000)) )
     {
-        // Wait 30 seconds
-        CTimePoint::TaskSleepFor(30000);
 
         // have lists files changed ?
-        if ( This->m_NodeWhiteList.NeedReload() )
+        if ( This->m_NodeWhiteList.NeedReload() && !This->m_Stop.Stopping() )
         {
             This->m_NodeWhiteList.ReloadFromFile();
         }
-        if ( This->m_NodeBlackList.NeedReload() )
+        if ( This->m_NodeBlackList.NeedReload() && !This->m_Stop.Stopping() )
         {
             This->m_NodeBlackList.ReloadFromFile();
         }
-        if ( This->m_PeerList.NeedReload() )
+        if ( This->m_PeerList.NeedReload() && !This->m_Stop.Stopping() )
         {
             This->m_PeerList.ReloadFromFile();
         }
@@ -337,18 +329,14 @@ bool CGateKeeper::IsValidatorCallsign(const CCallsign &callsign) const
 bool CGateKeeper::IsPeerListedOk(const CCallsign &callsign, const CIp &ip, char module) const
 {
     bool ok = true;
-    
-    // first check IP
-    
-    // next, check callsign
+
+    // check native entry, callsign and IP together
     if ( ok )
     {
-        // look for an exact match in the list
+        // an empty list authorizes nobody
         const_cast<CPeerCallsignList &>(m_PeerList).Lock();
-        if ( !m_PeerList.empty() )
-        {
-            ok = m_PeerList.IsCallsignListed(callsign, module);
-        }
+        const CCallsignListItem *item = m_PeerList.FindNativePeer(callsign, ip);
+        ok = (item != NULL) && item->HasModuleListed(module);
         const_cast<CPeerCallsignList &>(m_PeerList).Unlock();
     }
     
@@ -360,17 +348,13 @@ bool CGateKeeper::IsPeerListedOk(const CCallsign &callsign, const CIp &ip, char 
 {
     bool ok = true;
 
-    // first check IP
-
-    // next, check callsign
+    // check native entry, callsign and IP together
     if ( ok )
     {
-        // look for an exact match in the list
+        // an empty list authorizes nobody
         const_cast<CPeerCallsignList &>(m_PeerList).Lock();
-        if ( !m_PeerList.empty() )
-        {
-            ok = m_PeerList.IsCallsignListed(callsign, modules);
-        }
+        const CCallsignListItem *item = m_PeerList.FindNativePeer(callsign, ip);
+        ok = (item != NULL) && item->CheckListedModules(modules);
         const_cast<CPeerCallsignList &>(m_PeerList).Unlock();
     }
 

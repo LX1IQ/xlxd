@@ -29,6 +29,7 @@
 #ifndef cclient_h
 #define cclient_h
 
+#include <atomic>
 #include "ctimepoint.h"
 #include "cip.h"
 #include "ccallsign.h"
@@ -54,6 +55,9 @@ struct CEchoLink
     const int protocol;
     std::mutex mutex;
     std::atomic<bool> valid{true};
+    // Ingress bounds, written once at admission and read under the slot lock.
+    uint32 limit = 0;
+    std::chrono::steady_clock::time_point deadline;
 };
 
 struct CXmlNode;
@@ -128,9 +132,9 @@ public:
     // status
     virtual void Alive(void);
     virtual bool IsAlive(void) const                    { return false; }
-    virtual bool IsAMaster(void) const                  { return (m_ModuleMastered != ' '); }
-    virtual void SetMasterOfModule(char c)              { m_ModuleMastered = c; }
-    virtual void NotAMaster(void)                       { m_ModuleMastered = ' '; }
+    virtual bool IsAMaster(void) const                  { return (m_ModuleMastered.load(std::memory_order_relaxed) != ' '); }
+    virtual void SetMasterOfModule(char c)              { m_ModuleMastered.store(c, std::memory_order_relaxed); }
+    virtual void NotAMaster(void)                       { m_ModuleMastered.store(' ', std::memory_order_relaxed); }
     virtual void Heard(void)                            { m_LastHeardTime = std::time(NULL); }
 
     // keepalive scheduling (for outbound keepalives from reflector)
@@ -158,7 +162,8 @@ protected:
     char        m_ReflectorModule;
 
     // status
-    char        m_ModuleMastered;
+    // written under the Clients lock, also read under the Peers lock alone
+    std::atomic<char> m_ModuleMastered;
     CTimePoint  m_LastKeepaliveTime;
     std::time_t m_ConnectTime;
     std::time_t m_LastHeardTime;

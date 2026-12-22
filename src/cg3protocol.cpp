@@ -5,6 +5,8 @@
 //  Created by Marius Petrescu (YO2LOJ) on 03/06/2019.
 //  Copyright © 2019 Marius Petrescu (YO2LOJ). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -529,6 +531,28 @@ void CG3Protocol::HandleQueue(void)
     {
         CPacket *packet = packets[pi];
 
+        // The sender of this module's stream, from the origin stamped on its
+        // header. Router order per module is header, frames, ending, then the
+        // next stream's header, so the record covers late frames and the
+        // ending even after the stream closed and the master flag is cleared.
+        const bool isHeader = packet->IsDvHeader();
+        const int iModId = packet->GetModuleId() - 'A';
+        CG3StreamOwner *owner = ((iModId >= 0) && (iModId < NB_OF_MODULES)) ? &m_StreamOwner[iModId] : NULL;
+        bool stamped = false;
+        sockaddr_in origin = {};
+        if ( (owner != NULL) && isHeader )
+        {
+            const CDvHeaderPacket::Origin &o = ((const CDvHeaderPacket *)packet)->GetOrigin();
+            stamped = o.hasOwner && (o.generation != 0) &&
+                      (o.module == packet->GetModuleId()) && (o.streamId == packet->GetStreamId());
+            origin = o.endpoint;
+            owner->addr = origin.sin_addr.s_addr;
+            owner->sid = packet->GetStreamId();
+            owner->valid = false;   // set below if a G3 terminal sent it
+        }
+        const bool excludeOwner = (owner != NULL) && !isHeader && owner->valid &&
+                                  (owner->sid == packet->GetStreamId());
+
         // encode it
         CBuffer buffer;
         if ( EncodeDvPacket(*packet, &buffer) )
@@ -539,7 +563,19 @@ void CG3Protocol::HandleQueue(void)
             CClient *client = NULL;
             while ( (client = clients->FindNextClient(PROTOCOL_G3, &index)) != NULL )
             {
-                if ( !client->IsAMaster() && (client->GetReflectorModule() == packet->GetModuleId()) )
+                // Protocol identity: the origin is exactly this terminal's
+                // registered endpoint (address and G3 port). Clients of other
+                // protocols at the same address have their own endpoint.
+                // This does not depend on the stream still being open.
+                const bool sender = stamped &&
+                                    (client->GetIp().GetAddr() == origin.sin_addr.s_addr) &&
+                                    (client->GetIp().GetPort() == origin.sin_port);
+                if ( sender )
+                {
+                    owner->valid = true;
+                }
+                if ( !client->IsAMaster() && (client->GetReflectorModule() == packet->GetModuleId()) &&
+                     !sender && !(excludeOwner && (client->GetIp().GetAddr() == owner->addr)) )
                 {
                     // G3 headers sent 5x for reliability
                     int n = packet->IsDvHeader() ? 5 : 1;
@@ -599,9 +635,9 @@ bool CG3Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     bool newstream = false;
 
     // find the stream
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
 
-    if ( stream == NULL )
+    if ( !stream )
     {
         // no stream open yet, open a new one
         CCallsign via(Header->GetRpt1Callsign());
@@ -651,14 +687,15 @@ bool CG3Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
                 CCallsign rpt2Callsign(Header->GetRpt2Callsign());
 
                 // and try to open the stream
-                if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+                stream = g_Reflector.OpenStream(Header, client);
+                if ( stream )
                 {
                     // keep the handle — Header ownership transferred to stream
                     m_Streams.push_back(stream);
                     newstream = true;
                     Header = NULL;
                 }
-                else if ( g_Reflector.TryLateEntry(Header, client) )
+                else if ( Header != NULL && g_Reflector.TryLateEntry(Header, client) )
                 {
                     Header = NULL;  // ownership transferred
                 }
@@ -690,7 +727,7 @@ bool CG3Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     {
         // stream already open
         // skip packet, but tickle the stream
-        stream->Tickle();
+        stream->Tickle(stream);
         // and delete packet
         delete Header;
     }

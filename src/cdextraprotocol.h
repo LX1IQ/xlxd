@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -86,14 +85,16 @@ struct CDextraPendingAck
 class CDextraStreamCacheItem
 {
 public:
-    CDextraStreamCacheItem()     { m_uiOutboundStreamId = 0; m_bHasOwner = false; }
+    CDextraStreamCacheItem()     { m_uiOutboundStreamId = 0; m_Owner = None; }
     ~CDextraStreamCacheItem()    {}
 
     std::mutex      m_Mutex;        // protects fields from RX/TX thread races
     CDvHeaderPacket m_dvHeader;
     uint16          m_uiOutboundStreamId;
+    // Classify the existing endpoint once per header. Only Live and
+    // Collision have an RX echo exemption. No independent client borrow.
     CIp             m_OwnerIp;
-    bool            m_bHasOwner;
+    enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;
 };
 
 // Client cache item for reducing lock contention in HandleQueue
@@ -103,7 +104,7 @@ public:
     CDextraClientCacheItem()     { m_bInitialized = false; }
     ~CDextraClientCacheItem()    {}
 
-    std::vector<CIp>    m_ClientIps;        // IPs of non-master clients on this module
+    std::vector<CIp>    m_ClientIps;        // IPs of non-peer clients on this module
     CTimePoint          m_LastRefresh;      // When cache was last refreshed
     std::mutex          m_Mutex;            // Protects cache access from race conditions
     bool                m_bInitialized;     // Track if cache has ever been populated
@@ -132,7 +133,7 @@ protected:
     // queue helper
     void HandleQueue(void);
     void RefreshClientCache(int iModId);
-    void SendToModuleClients(int iModId, const CBuffer &buffer, int repeatCount, bool hasOwner, const CIp &ownerIp);
+    void SendToModuleClients(int iModId, const CBuffer &buffer, int repeatCount, bool hasOwner, const CIp &ownerIp, const CIp *sender);
 
     // pending ack helpers
     void HandlePendingAcks(void);

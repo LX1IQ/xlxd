@@ -60,6 +60,7 @@ public:
     const CIp &GetIp(void) const                    { return m_Ip; }
     const char *GetModules(void)                    { return m_Modules; }
     uint16 GetPort(void) const                      { return m_uiPort; }
+    const char *GetUrl(void) const                  { return m_szUrl; }
 
     // For REF peers: modules string is "XY" where X=local module, Y=remote module
     char GetLocalModule(void) const                 { return (m_Modules[0] != '\0') ? m_Modules[0] : ' '; }
@@ -69,7 +70,9 @@ public:
     void SetPort(uint16 port)                       { m_uiPort = port; }
 
     // update
-    void ResolveIp(void)                            { m_Ip = CIp(m_szUrl); }
+    void ResolveIp(void)                            { SetIp(CIp(m_szUrl)); }
+    // a failed lookup keeps the last known address
+    void SetIp(const CIp &ip)                       { if ( ip.GetAddr() != INADDR_NONE ) m_Ip = ip; }
 
 protected:
     // data

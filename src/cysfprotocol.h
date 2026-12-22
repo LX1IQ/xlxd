@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 20/05/2018.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -67,11 +69,19 @@
 class CYsfStreamCacheItem
 {
 public:
-    CYsfStreamCacheItem()     { m_uiOutboundStreamId = 0; m_bHasOwner = false; m_uiLastSubid = 0; }
+    CYsfStreamCacheItem()     { m_uiOutboundStreamId = 0; m_Owner = None; m_uiLastSubid = 0; }
     ~CYsfStreamCacheItem()    {}
 
+    // second address to exclude, only while m_Owner is Collision
+    bool GetCollisionSender(CIp *ip)
+    {
+        if ( m_Owner != Collision ) return false;
+        *ip->GetSockAddr() = m_dvHeader.GetOrigin().endpoint;
+        return true;
+    }
+
     // m_Mutex protects fields shared between RX and TX threads:
-    //   m_bHasOwner, m_OwnerIp, m_uiOutboundStreamId
+    //   m_Owner, m_OwnerIp, m_uiOutboundStreamId
     // TX-only fields (no lock needed — only written/read by HandleQueue):
     //   m_dvHeader, m_dvFrames, m_uiLastSubid
     std::mutex      m_Mutex;
@@ -81,7 +91,7 @@ public:
     uint8           m_uiLastSubid;          // TX-only: quintuplet position (0=none, 1-4)
     uint16          m_uiOutboundStreamId;   // shared: snapshotted under lock
     CIp             m_OwnerIp;              // shared: snapshotted under lock
-    bool            m_bHasOwner;            // shared: snapshotted under lock
+    enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;  // shared: snapshotted under lock
 };
 
 class CYsfClientCacheItem

@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 09/10/2019.
 //  Copyright © 2019 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -86,7 +89,7 @@ protected:
     CWiresxPacketQueue m_PacketQueue;
     
     // thread
-    bool               m_bStopThread;
+    std::atomic<bool>  m_bStopThread;
     std::thread        *m_pThread;
 };
 

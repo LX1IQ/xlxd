@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 29/10/2019.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -200,8 +202,8 @@ bool CImrsProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     bool newstream = false;
     
     // find the stream (match on both StreamId and IP to avoid false matches)
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         CCallsign via(Header->GetRpt1Callsign());
@@ -233,14 +235,15 @@ bool CImrsProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
             rpt2Callsign = Header->GetRpt2Callsign();
 
             // and try to open the stream
-            if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+            stream = g_Reflector.OpenStream(Header, client);
+            if ( stream )
             {
                 // keep the handle — Header ownership transferred to stream
                 m_Streams.push_back(stream);
                 newstream = true;
                 Header = NULL;
             }
-            else if ( g_Reflector.TryLateEntry(Header, client) )
+            else if ( Header != NULL && g_Reflector.TryLateEntry(Header, client) )
             {
                 Header = NULL;  // ownership transferred
             }
@@ -265,7 +268,7 @@ bool CImrsProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     {
         // stream already open
         // skip packet, but tickle the stream
-        stream->Tickle();
+        stream->Tickle(stream);
         // and delete packet
         delete Header;
     }
@@ -348,12 +351,20 @@ void CImrsProtocol::HandleQueue(void)
         if ( buffer.size() > 0 )
         {
             // push to all clients linked to the module and who are not streaming in
+            // never send a transmission back to its sender, also when it has
+            // already ended (the cached header carries the sender's stamp)
+            const CDvHeaderPacket &header = m_StreamsCache[iModId].m_dvHeader;
+            const CDvHeaderPacket::Origin &origin = header.GetOrigin();
+            const bool stamped = origin.hasOwner && origin.generation &&
+                origin.module == header.GetModuleId() && origin.streamId == header.GetStreamId();
+            const CIp senderIp(&origin.endpoint);
             CClients *clients = g_Reflector.GetClients();
             int index = -1;
             CClient *client = NULL;
             while ( (client = clients->FindNextClient(PROTOCOL_IMRS, &index)) != NULL )
             {
-                if ( !client->IsAMaster() && (client->GetReflectorModule() == packet->GetModuleId()) )
+                if ( !client->IsAMaster() && (client->GetReflectorModule() == packet->GetModuleId()) &&
+                     !(stamped && senderIp == client->GetIp()) )
                 {
                     m_Socket.SendVoice(buffer, client->GetIp(), IMRS_PORT);
                 }

@@ -4,6 +4,9 @@
 //
 //  Created for NXDN Reflector peering support
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -31,19 +34,12 @@
 
 CNxdnIdDir::CNxdnIdDir()
 {
-    m_bStopThread = false;
     m_pThread = NULL;
 }
 
 CNxdnIdDir::~CNxdnIdDir()
 {
-    // kill threads
-    m_bStopThread = true;
-    if ( m_pThread != NULL )
-    {
-        m_pThread->join();
-        delete m_pThread;
-    }
+    Close();
 }
 
 
@@ -55,8 +51,6 @@ bool CNxdnIdDir::Init(void)
     // load content
     Reload();
 
-    // reset stop flag
-    m_bStopThread = false;
 
     // start  thread;
     m_pThread = new std::thread(CNxdnIdDir::Thread, this);
@@ -66,7 +60,7 @@ bool CNxdnIdDir::Init(void)
 
 void CNxdnIdDir::Close(void)
 {
-    m_bStopThread = true;
+    RequestStop();
     if ( m_pThread != NULL )
     {
         m_pThread->join();
@@ -80,13 +74,11 @@ void CNxdnIdDir::Close(void)
 
 void CNxdnIdDir::Thread(CNxdnIdDir *This)
 {
-    while ( !This->m_bStopThread )
+    while ( !This->m_Stop.Wait(std::chrono::milliseconds(NXDNIDDB_REFRESH_RATE * 60000)) )
     {
-        // Wait for refresh period (in minutes, converted to ms)
-        CTimePoint::TaskSleepFor(NXDNIDDB_REFRESH_RATE * 60000);
 
         // have lists files changed ?
-        if ( This->NeedReload() )
+        if ( This->NeedReload() && !This->m_Stop.Stopping() )
         {
             This->Reload();
         }
@@ -103,11 +95,8 @@ bool CNxdnIdDir::Reload(void)
 
     if ( LoadContent(&buffer) )
     {
-        Lock();
-        {
-            ok = RefreshContent(buffer);
-        }
-        Unlock();
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        ok = RefreshContent(buffer);
     }
     return ok;
 }

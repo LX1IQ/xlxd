@@ -81,7 +81,7 @@ CDvLastFramePacket::CDvLastFramePacket(const uint8 *codec2, uint16 sid, uint8 pi
 // copy constructor
     
 CDvLastFramePacket::CDvLastFramePacket(const CDvLastFramePacket &DvFrame)
-    : CDvFramePacket(DvFrame)
+    : CDvFramePacket(DvFrame), m_DeferredReservation(DvFrame.m_DeferredReservation)
 {
 }
 

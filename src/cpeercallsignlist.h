@@ -47,6 +47,16 @@ public:
 
     // find by IP
     CCallsignListItem *FindListItemByIp(const CIp &);
+
+    // native XLX entry with this callsign and address
+    const CCallsignListItem *FindNativePeer(const CCallsign &, const CIp &) const;
+
+    // store an address resolved without the list lock
+    void UpdateIp(const CCallsignListItem &);
+
+protected:
+    // external entries that lead to a native XLX peer
+    void CheckSecondPaths(void);
 };
 
 

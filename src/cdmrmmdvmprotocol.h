@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 04/03/2017.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -57,7 +59,7 @@
 class CDmrmmdvmStreamCacheItem
 {
 public:
-    CDmrmmdvmStreamCacheItem()     { m_uiSeqId = 0; m_uiLastSubid = 0; m_uiOutboundStreamId = 0; m_bHasOwner = false; }
+    CDmrmmdvmStreamCacheItem()     { m_uiSeqId = 0; m_uiLastSubid = 0; m_uiOutboundStreamId = 0; m_Owner = None; }
     ~CDmrmmdvmStreamCacheItem()    {}
 
     CDvHeaderPacket m_dvHeader;
@@ -69,7 +71,7 @@ public:
     uint8  m_uiLastSubid;          // tracks triplet position (0=none, 1=frame0 cached, 2=frame0+1 cached)
     uint16 m_uiOutboundStreamId;
     CIp    m_OwnerIp;
-    bool   m_bHasOwner;
+    enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;
 };
 
 class CDmrmmdvmClientCacheItem

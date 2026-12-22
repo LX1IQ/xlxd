@@ -8,7 +8,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -33,6 +32,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <random>
 #include "cusers.h"
 #include "cclients.h"
 #include "cpeers.h"
@@ -73,7 +73,9 @@ public:
     
     // operation
     bool Start(void);
-    void Stop(void);
+    enum class State : unsigned char { Running, Stopping, Stopped, Incomplete };
+    State Stop(void);
+    bool IsStopping() const { return m_State.load() != State::Running; }
     
     // clients
     CClients  *GetClients(void)                     { m_Clients.Lock(); return &m_Clients; }
@@ -86,12 +88,15 @@ public:
     bool IsEchoModule(char) const;
     bool IsEchoStream(CPacketStream *);
     bool IsEchoPlayback(uint16, int, const CIp &) const;
-    bool IsStopping() const { return m_bStopThreads; }
     void FinishEcho();
 
     // stream opening & closing
-    CPacketStream *OpenStream(CDvHeaderPacket *, CClient *);
-    bool CloseStream(CPacketStream *);
+    // Both admission calls clear the caller pointer on transfer only.
+    // Empty result with cleared header means consumed and already retired.
+    CStreamReservation OpenStream(CDvHeaderPacket *&, CClient *);
+    bool CloseStream(CStreamReservation, bool expiredOnly = false,
+                     std::unique_ptr<CPacket> last = nullptr);
+    void ForgetClient(CClient *); // Clients held, before removal
 
     // Codec presence accounting (used by OpenStream to decide whether
     // a local transcode is required to fill missing codecs for the
@@ -107,10 +112,13 @@ public:
     uint32 GetNeededCodecsOnModule(char module) const;
 
     // late entry support
-    bool TryLateEntry(CDvHeaderPacket *, CClient *);
-    bool BufferPendingFrame(uint16 streamId, CPacket *frame, int protocol, const CIp *ip);
-    CPacketStream *GetPromotedStream(uint16 streamId, int protocol, const CIp *ip);
-    void CancelPendingEntry(uint16 streamId, int protocol, const CIp *ip);
+    bool TryLateEntry(CDvHeaderPacket *&, CClient *);
+    // False leaves ownership with the caller. An enabled native Echo
+    // source (protocol != PROTOCOL_NONE) matches only its own full endpoint.
+    bool BufferPendingFrame(uint16 streamId, std::unique_ptr<CPacket> &frame,
+                            int protocol = PROTOCOL_NONE, const CIp *ip = nullptr);
+    CStreamReservation GetPromotedStream(uint16 streamId, bool cancelWaiting = false,
+                                         int protocol = PROTOCOL_NONE, const CIp *ip = nullptr);
     
     // users
     CUsers  *GetUsers(void)                         { m_Users.Lock(); return &m_Users; }
@@ -139,6 +147,10 @@ protected:
     static void JsonReportThread(CReflector *);
 
     // streams
+    enum class CloseProgress { Waiting, Finished, RetirementPending, Failed };
+    void ClearPromoted(CStreamReservation, int);
+    int BeginDrain(CStreamReservation, bool, std::unique_ptr<CPacket>);
+    CloseProgress AdvanceDrain(CStreamReservation, int, int &waitedMs, bool yieldToRouter);
     bool          IsStreamOpen(const CDvHeaderPacket *);
     char          GetStreamModule(CPacketStream *);
 
@@ -174,7 +186,8 @@ private:
     bool m_XmlWaitingForChange = false;
     bool MarkEchoChange();
     bool ReleaseEchoReservation(CPacketStream *);
-    void RequestStop();
+    // Call after m_State leaves Running. Serializes with the XML wait predicate.
+    void WakeXmlForStop();
 
 protected:
     // objects
@@ -197,7 +210,9 @@ protected:
     mutable std::mutex m_EchoGuardMutex;
     std::deque<EchoPlayback> m_EchoGuards;
     void PruneEchoGuards();
-    void RouteEcho(CPacketStream *);
+    // Router of the Echo module only, inside the ordinary slot lifecycle.
+    void RecordEcho(CPacketStream *, std::unique_ptr<CPacket>);
+    void CompleteEcho(CPacketStream *);
     void ClearEcho();
 
     // queues
@@ -208,7 +223,10 @@ protected:
     std::array<std::mutex, NB_OF_MODULES>    m_PendingMutex;
     
     // threads
-    std::atomic<bool> m_bStopThreads;
+    std::atomic<State> m_State { State::Running };
+    bool StartComponents();
+    State CoordinateStop(bool &unsafeExit);
+    void StopComponents(bool &unsafeExit);
     std::array<std::thread *, NB_OF_MODULES> m_RouterThreads;
     std::thread    *m_XmlReportThread;
     std::thread    *m_JsonReportThread;

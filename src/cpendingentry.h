@@ -35,6 +35,8 @@
 #include "ctimepoint.h"
 #include "cip.h"
 #include <deque>
+#include <memory>
+#include "cstreamreservation.h"
 
 // Forward declarations
 class CClient;
@@ -60,6 +62,7 @@ public:
     ~CPendingEntry();
 
     // lifecycle
+    // Own the header until Clear. The client remains borrowed.
     void Set(CDvHeaderPacket *header, CClient *client);
     void Clear(void);
 
@@ -79,23 +82,23 @@ public:
     bool  IsExpired(void) const;
     bool  IsBufferFull(void) const          { return (int)m_Frames.size() >= PENDING_BUFFER_MAX_FRAMES; }
 
-    // buffer a frame (takes ownership). Returns false if not buffering.
-    bool BufferFrame(CPacket *frame);
+    // Consume on success only. A refusal leaves the input with its caller.
+    bool BufferFrame(std::unique_ptr<CPacket> &frame);
 
     // stop buffering, discard frames, keep header (buffer full transition)
     void TransitionToHeaderOnly(void);
 
     // promote: set the stream pointer for frame forwarding
-    void Promote(CPacketStream *stream);
+    void Promote(CStreamReservation stream);
 
     // replay buffered frames into a stream (transfers ownership)
-    void ReplayInto(CPacketStream *stream);
+    void ReplayInto(CStreamReservation stream);
 
     // accessors
     CDvHeaderPacket *GetHeader(void)        { return m_Header; }
     CClient         *GetClient(void)        { return m_Client; }
     uint16          GetStreamId(void) const { return m_uiStreamId; }
-    CPacketStream   *GetPromotedStream(void){ return m_PromotedStream; }
+    CStreamReservation GetPromotedStream(void){ return m_PromotedStream; }
 
 private:
     // cleanup helper
@@ -110,7 +113,7 @@ private:
     CIp                     m_SourceIp;
     CTimePoint              m_CreatedTime;
     std::deque<CPacket *>   m_Frames;           // owned, heap-allocated
-    CPacketStream          *m_PromotedStream;   // NOT owned, set during PROMOTED
+    CStreamReservation      m_PromotedStream;   // NOT owned, set during PROMOTED
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////

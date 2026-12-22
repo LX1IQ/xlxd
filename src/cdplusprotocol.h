@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -65,15 +64,17 @@ class CDplusClient;
 class CDPlusStreamCacheItem
 {
 public:
-    CDPlusStreamCacheItem()     { m_iSeqCounter = 0; m_uiOutboundStreamId = 0; m_bHasOwner = false; }
+    CDPlusStreamCacheItem()     { m_iSeqCounter = 0; m_uiOutboundStreamId = 0; m_Owner = None; }
     ~CDPlusStreamCacheItem()    {}
 
     std::mutex      m_Mutex;        // protects fields from RX/TX thread races
     CDvHeaderPacket m_dvHeader;
     uint8           m_iSeqCounter;
     uint16          m_uiOutboundStreamId;
+    // Classify the existing endpoint once per header. Only Live and
+    // Collision have an RX echo exemption. No independent client borrow.
     CIp             m_OwnerIp;
-    bool            m_bHasOwner;
+    enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;
 };
 
 // Cached client info for DPlus - includes dongle status for header handling
@@ -91,7 +92,7 @@ public:
     CDplusClientCache()          { m_bInitialized = false; }
     ~CDplusClientCache()         {}
 
-    std::vector<CDplusCachedClient>  m_Clients;     // All non-master DPlus clients
+    std::vector<CDplusCachedClient>  m_Clients;     // All non-peer DPlus clients
     CTimePoint                       m_LastRefresh; // When cache was last refreshed
     std::mutex                       m_Mutex;       // Protects cache access
     bool                             m_bInitialized;

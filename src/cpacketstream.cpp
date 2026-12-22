@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -26,6 +25,7 @@
 // ----------------------------------------------------------------------------
 
 #include "main.h"
+#include <cstdio>
 #include "cpacketstream.h"
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -53,16 +53,19 @@ bool CPacketStream::Open(const CDvHeaderPacket &DvHeader, CClient *client)
 {
     bool ok = false;
 
-    // not already open?
-    if ( !m_bOpen && !IsEchoReserved() )
+    // Close publishes !m_bOpen before teardown finishes. A private Echo
+    // reservation outlives the opening until its playback has finished.
+    if ( !m_bOpen && !m_bClosing && !ExhaustedLocked() && !IsEchoReserved() )
     {
         // Phase 1 of a two-phase open: reserve the stream and record the
         // owner, but do NOT negotiate with the transcoder yet. The caller
         // (CReflector::OpenStream) finishes the handshake asynchronously
         // via AttachCodecStream(), releasing reflector locks during the
         // potentially slow AMBEd negotiation.
-        m_bOpen = true;
         m_bCodecPending = true;
+        m_Loss = {};
+        m_DrainSealed = false;
+        m_UnpublishedClose = false;
         m_uiStreamId = DvHeader.GetStreamId();
         m_uiPacketCntr = 0;
         m_DvHeader = DvHeader;
@@ -81,43 +84,94 @@ bool CPacketStream::Open(const CDvHeaderPacket &DvHeader, CClient *client)
         m_uiInputCodec = client->GetCodec();
         m_CodecStream = NULL;
         m_uiPreCodecDropped = 0;
+        ++m_Generation;
+        // Stamp the private copy once under the slot lock, before attachment.
+        auto &origin = m_DvHeader.m_Origin;
+        origin.generation = m_Generation;
+        origin.endpoint = *m_CachedOwnerIp.GetSockAddr();
+        origin.streamId = DvHeader.GetStreamId();
+        origin.module = DvHeader.GetRpt2Module();
+        origin.local = DvHeader.IsLocalOrigin();
+        origin.hasOwner = true;
+        m_bOpen = true;
         ok = true;
     }
     return ok;
 }
 
-void CPacketStream::AttachCodecStream(CCodecStream *codecStream, bool transcodeRequested)
+// A live lookup and its optional transfer share one critical section.
+// Historical endpoint matching deliberately ignores source port changes.
+// Enabled native Echo protocols compare the full endpoint on every stream.
+bool CPacketStream::MatchInput(CStreamReservation r, uint16 sid, const CIp *ip,
+                               std::unique_ptr<CPacket> *frame, bool endpoint)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    if ( !AcceptsLocked(r) || GetStreamId() != sid )
+        return false;
+    const CIp *owner = GetOwnerIp();
+    if ( endpoint && (!ip || !owner || !(*owner == *ip)) )
+        return false;
+    if ( ip && (!owner || ip->GetAddr() != owner->GetAddr()) )
+        return false;
+    if ( frame )
+        Push(std::move(*frame));
+    return true;
+}
+
+void CPacketStream::Tickle(CStreamReservation r)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    if ( AcceptsLocked(r) )
+        m_LastPacketTime.Now();
+}
+
+bool CPacketStream::ClaimClose(CStreamReservation r, bool expiredOnly, std::unique_ptr<CPacket> last)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    // A private Echo recording also expires at its admission bound.
+    if ( !AcceptsLocked(r) || (expiredOnly && !IsExpired() && !EchoExpired()) )
+        return false;
+    if ( last )
+    {
+        if ( last->GetStreamId() != GetStreamId() || !last->IsLastPacket() )
+            return false;
+        Push(std::move(last));
+    }
+    if ( !TryBeginClose() ) return false;
+    // A returning negotiation can clear the pending flag during the drain.
+    m_UnpublishedClose = m_bHasPendingHeader;
+    return true;
+}
+
+void CPacketStream::AttachCodecStream(CStreamReservation opening, CCodecStream *&codecStream,
+                                      bool transcodeRequested, bool stopping)
 {
     // Caller holds the CPacketStream lock.
     // Phase 3 of the two-phase open: attach the negotiated CCodecStream
     // (or NULL if the transcoder was unavailable) and replay any voice
     // frames that were buffered during Phase 2.
 
-    // If the stream was closed concurrently (CloseStream ran while we were
-    // negotiating the transcoder), release the codec stream right back to
-    // the transcoder and drop any buffered frames AND the pending header.
-    // A header was never emitted in this scenario, so receivers on the
-    // egress protocols simply never see the aborted transmission — this
-    // is a mild behavioural change from the old "immediate push at Phase
-    // 1" design, where a very short keyup would leave an orphan header on
-    // listeners' last-heard displays even though no voice played.
-    if ( !m_bOpen || m_bClosing )
+    if ( m_bOpen && codecStream && codecStream == m_CodecStream )
     {
-        if ( codecStream != NULL )
-        {
-            g_Transcoder.ReleaseStream(codecStream);
-        }
-        while ( !m_PreCodecBuffer.empty() )
-        {
-            delete m_PreCodecBuffer.front();
-            m_PreCodecBuffer.pop();
-        }
+        codecStream = NULL;
+        return;
+    }
+    if ( !opening || !(ReservationLocked() == opening) || !m_bCodecPending )
+        return;
+
+    // Only the original closing opening can surrender its unpublished FIFO.
+    if ( (m_bClosing & Closing) || stopping )
+    {
+        if ( stopping ) m_Loss.Note(Cause::Shutdown);
+        if ( m_bHasPendingHeader ) m_Loss.flags |= Header;
+        DiscardPreCodec();
         m_bHasPendingHeader = false;
         m_bCodecPending = false;
         return;
     }
 
     m_CodecStream = codecStream;
+    codecStream = NULL;
     // Only warn when the caller actually asked for transcoding and didn't
     // get any (e.g. ambed unavailable). Paths that intentionally skip the
     // transcoder (late-entry promotion) pass transcodeRequested=false.
@@ -140,7 +194,7 @@ void CPacketStream::AttachCodecStream(CCodecStream *codecStream, bool transcodeR
     // old behaviour's semantics for the ambed-unavailable scenario.
     if ( m_bHasPendingHeader )
     {
-        push(new CDvHeaderPacket(m_DvHeader));
+        PushOwned(std::unique_ptr<CPacket>(new CDvHeaderPacket(m_DvHeader)));
         m_bHasPendingHeader = false;
     }
 
@@ -148,17 +202,17 @@ void CPacketStream::AttachCodecStream(CCodecStream *codecStream, bool transcodeR
     // now live (transcoder if attached and connected, otherwise bypass).
     while ( !m_PreCodecBuffer.empty() )
     {
-        CPacket *pkt = m_PreCodecBuffer.front();
+        std::unique_ptr<CPacket> pkt(m_PreCodecBuffer.front());
         m_PreCodecBuffer.pop();
         if ( m_CodecStream != NULL && m_CodecStream->IsConnected() && pkt->HaveTranscodableAmbe() )
         {
             m_CodecStream->Lock();
-            m_CodecStream->push(pkt);
+            m_CodecStream->PushOwned(std::move(pkt));
             m_CodecStream->Unlock();
         }
         else
         {
-            push(pkt);
+            PushOwned(std::move(pkt));
         }
     }
 
@@ -172,45 +226,158 @@ void CPacketStream::AttachCodecStream(CCodecStream *codecStream, bool transcodeR
     m_bCodecPending = false;
 }
 
-void CPacketStream::Close(void)
+void CPacketStream::PublishCodec(CStreamReservation opening, CCodecStream *codec,
+                                  std::unique_ptr<CPacket> packet)
 {
-    // update status
-    m_bOpen = false;
-    m_bCodecPending = false;
-    // Clear the pending-header flag for hygiene. If Close() runs before
-    // AttachCodecStream(), the header was never emitted — we deliberately
-    // do NOT push it here, matching the early-close branch in
-    // AttachCodecStream (see comment there for rationale).
-    m_bHasPendingHeader = false;
-    m_uiStreamId = 0;
-    m_OwnerClient = NULL;
-    m_bHasCachedOwnerIp = false;
-    g_Transcoder.ReleaseStream(m_CodecStream);
-    m_CodecStream = NULL;
-
-    // If the stream is being closed before AttachCodecStream() ran (e.g.
-    // the transcoder negotiation failed in some exceptional way and
-    // CloseStream is about to clean up), drain any leftover buffered
-    // voice frames. In normal flow this queue is already empty.
-    while ( !m_PreCodecBuffer.empty() )
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    // Closing still drains until detachment. Never run ingress processing twice.
+    if ( PublicationOpenLocked() && opening && ReservationLocked() == opening && codec && m_CodecStream == codec )
+        PushOwned(std::move(packet));
+    else if ( opening && opening.slot == this && opening.generation == m_Generation && codec &&
+              (!m_CodecStream || m_CodecStream == codec) && !(m_Loss.flags & Reported) &&
+              (m_DrainSealed || !m_bOpen) )
     {
-        delete m_PreCodecBuffer.front();
-        m_PreCodecBuffer.pop();
+        ++m_Loss.rejected;
+        if ( packet->IsLastPacket() ) m_Loss.terminal |= Returned;
     }
 }
 
-////////////////////////////////////////////////////////////////////////////////////////
-// push & pop
-
-void CPacketStream::Push(CPacket *Packet)
+// Global seal, after producers exit. Workers can still hold private
+// batches, so revoke publication but leave queues and the header intact.
+void CPacketStream::Seal()
 {
-    if (IsEchoReserved() && (!m_bOpen || m_bClosing || EchoExpired() ||
+    Summary retained;
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if ( m_bOpen || AwaitingRouterLocked() ) m_Loss.Note(Cause::Shutdown);
+        if ( m_bHasPendingHeader ) m_Loss.flags |= Header;
+        m_bOpen = false;
+        // The coordinator joined the router and producers. Blocked survives.
+        if ( AwaitingRouterLocked() ) FinishRetirementLocked();
+        if ( m_Loss.flags & ReleaseFailed ) SnapshotLocked(retained, false);
+    }
+    retained.Print(m_DvHeader.GetRpt2Module(), "retained", NB_OF_PROTOCOLS);
+}
+
+// Only after the last worker and router have joined. Protocol copies
+// transferred by the router remain exclusively protocol-owned.
+void CPacketStream::DisposeResidual()
+{
+    Summary summary;
+    if ( !empty() || !m_PreCodecBuffer.empty() ) m_Loss.Note(Cause::Shutdown);
+    SnapshotLocked(summary, true);
+    summary.Print(m_DvHeader.GetRpt2Module(), "shutdown-settled", NB_OF_PROTOCOLS);
+    m_bCodecPending = false;
+    m_bHasPendingHeader = false;
+    m_uiStreamId = 0;
+    m_bHasCachedOwnerIp = false;
+}
+
+void CPacketStream::DiscardPreCodec()
+{
+    while ( !m_PreCodecBuffer.empty() )
+    {
+        auto *packet = m_PreCodecBuffer.front();
+        m_PreCodecBuffer.pop();
+        ++m_Loss.pre;
+        if ( packet->IsLastPacket() ) m_Loss.terminal |= Pre;
+        delete packet;
+    }
+}
+
+// Exclusive after producer/worker exit, or under the slot lock at settlement.
+// Never dispose the FIFO for a budget timeout. Ordinary retirement requires
+// successful handoff unless a proven transfer failure sealed that generation.
+void CPacketStream::SnapshotLocked(Summary &out, bool dispose)
+{
+    if ( m_Loss.cause == Cause::None || (m_Loss.flags & Reported) ) return;
+    if ( dispose )
+    {
+        DiscardPreCodec();
+        while ( !empty() )
+        {
+            auto *packet = front();
+            pop();
+            ++out.fifo;
+            if ( packet->IsLastPacket() ) m_Loss.terminal |= Fifo;
+            delete packet;
+        }
+    }
+    out.generation = m_Generation;
+    out.loss = m_Loss;
+    m_Loss.flags |= Reported;
+}
+
+void CPacketStream::Summary::Print(char module, const char *state, int targets) const
+{
+    if ( !generation ) return;
+    const char *reason = "none";
+    switch ( loss.cause )
+    {
+        case Cause::Budget: reason = "budget"; break;
+        case Cause::Transfer: reason = "transfer"; break;
+        case Cause::Shutdown: reason = "shutdown"; break;
+        case Cause::Unpublished: reason = "unpublished"; break;
+        case Cause::Release: reason = "release"; break;
+        case Cause::None: break;
+    }
+    const unsigned missing = loss.FailedTransfer() ? targets - loss.firstMissing : 0;
+    const unsigned terminal = loss.terminal | loss.codecTerminal;
+    char line[512];
+    std::snprintf(line, sizeof(line),
+        "Drain module=%c generation=%llu cause=%s settlement=%s failure=%s "
+        "prefix=%u poppedUnserved=%u/%d popped=%u fifo=%llu pre=%u input=%llu jitter=%llu "
+        "rejected=%llu unpublished=%u terminalMask=%u partialTerminalUnserved=%u",
+        module, (unsigned long long)generation, reason, state,
+        loss.flags & Duplicate ? "duplicate" : loss.flags & Insert ? "insert" : "none",
+        unsigned(loss.firstMissing), missing, targets, unsigned(loss.FailedTransfer()),
+        (unsigned long long)fifo, unsigned(loss.pre), (unsigned long long)loss.input,
+        (unsigned long long)loss.jitter, (unsigned long long)loss.rejected,
+        unsigned(bool(loss.flags & Header)), terminal, terminal & Partial ? missing : 0U);
+    std::cout << line << std::endl;
+}
+
+bool CPacketStream::Close()
+{
+    CStreamReservation opening;
+    CCodecStream *codec;
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if ( !m_bOpen ) return false;
+        opening = ReservationLocked();
+        codec = m_CodecStream;
+        m_CodecStream = nullptr;
+        m_bOpen = false;
+        m_bCodecPending = false;
+        m_bHasPendingHeader = false;
+        m_uiStreamId = 0;
+        m_OwnerClient = nullptr;
+        m_bHasCachedOwnerIp = false;
+        DiscardPreCodec();
+    }
+    if ( !codec || g_Transcoder.ReleaseStream(codec, opening) )
+        return true;
+
+    // Inaccessible while closed. Keep the opaque claim, even on a
+    // membership mismatch. Neither EndClose nor a second release is safe.
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    m_Loss.Note(Cause::Release);
+    m_Loss.flags |= ReleaseFailed;
+    BlockReuse();
+    m_CodecStream = codec;
+    return false;
+}
+
+void CPacketStream::Push(std::unique_ptr<CPacket> Packet)
+{
+    // Private Echo ingress is bounded and local only. Any violation
+    // invalidates the recording. The packet is consumed on return.
+    if (IsEchoReserved() && (!m_bOpen || (m_bClosing & Closing) || EchoExpired() ||
         !Packet->IsDvFrame() || !Packet->IsLocalOrigin() ||
         Packet->GetStreamId() != m_uiStreamId ||
-        m_uiPacketCntr >= m_EchoLimit + (Packet->IsLastPacket() ? 1U : 0U)))
+        m_uiPacketCntr >= m_EchoLink->limit + (Packet->IsLastPacket() ? 1U : 0U)))
     {
         m_EchoLink->valid = false;
-        delete Packet;
         return;
     }
     // update stream dependent packet data
@@ -218,16 +385,13 @@ void CPacketStream::Push(CPacket *Packet)
     Packet->UpdatePids(m_uiPacketCntr);
     if (Packet->IsDvFrame()) { m_uiPacketCntr++; }
 
-    // If the transcoder stream is still being opened (Phase 2 of the
-    // two-phase open), buffer transcodable voice frames so they can be
-    // replayed through the transcoder once it attaches. Non-transcodable
-    // packets (DV header, DV last-frame) go straight to the stream queue
-    // so they reach clients without added latency.
+    // Transcodable packets include last frames. Keep the existing capacity.
     if ( m_bCodecPending && Packet->HaveTranscodableAmbe() )
     {
         if ( m_PreCodecBuffer.size() < PRE_CODEC_BUFFER_MAX )
         {
-            m_PreCodecBuffer.push(Packet);
+            m_PreCodecBuffer.push(Packet.get());
+            Packet.release();
         }
         else
         {
@@ -236,7 +400,8 @@ void CPacketStream::Push(CPacket *Packet)
             // AttachCodecStream() can log it. We drop the NEW frame to
             // preserve the continuous run of already-buffered audio.
             m_uiPreCodecDropped++;
-            delete Packet;
+            if ( Packet->IsLastPacket() ) m_Loss.terminal |= Overflow;
+            // The input owner disposes of the rejected packet on return.
         }
         return;
     }
@@ -253,12 +418,12 @@ void CPacketStream::Push(CPacket *Packet)
                 // yes, push packet to trancoder queue
                 // trancoder will push it after transcoding
                 // is completed
-                m_CodecStream->push(Packet);
+                m_CodecStream->PushOwned(std::move(Packet));
             }
             else
             {
                 // no, just bypass transcoder
-                push(Packet);
+                PushOwned(std::move(Packet));
             }
         }
         m_CodecStream->Unlock();
@@ -266,43 +431,59 @@ void CPacketStream::Push(CPacket *Packet)
     else
     {
         // No transcoder, push directly
-        push(Packet);
+        PushOwned(std::move(Packet));
     }
 }
 
-bool CPacketStream::IsEmpty(void)
+// Only the winning close pins the installed codec across this sample.
+// No codec input can be replenished after ClaimClose. Never nest these locks.
+bool CPacketStream::PipelineEmpty()
 {
-    // Snapshot m_CodecStream under the stream lock. It is nulled in
-    // Close(); without the snapshot, the drain loop (which calls us
-    // without holding the stream lock) could read a freed pointer after
-    // Close() runs. The snapshot is safe to dereference outside the
-    // lock because the CloseStream serialisation guarantee (see
-    // TryBeginClose) means the object is not freed while a drain is in
-    // progress on the same stream.
     CCodecStream *codec;
-    Lock();
-    codec = m_CodecStream;
-    bool preCodecEmpty = m_PreCodecBuffer.empty();
-    Unlock();
-
-    // While the transcoder is still opening (Phase 2), voice frames are
-    // held in the pre-codec buffer. Treat the stream as non-empty until
-    // AttachCodecStream() drains that buffer.
-    if ( !preCodecEmpty )
     {
-        return false;
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if ( !m_PreCodecBuffer.empty() ) return false;
+        codec = m_bOpen ? m_CodecStream : nullptr;
     }
+    return !codec || codec->IsEmpty();
+}
 
-    if ( codec != NULL && !codec->IsEmpty() )
+bool CPacketStream::IsEmpty()
+{
+    if ( !PipelineEmpty() ) return false;
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    return empty() && !m_RouterBusy;
+}
+
+CPacketStream::Drain CPacketStream::TrySealDrain(CStreamReservation r)
+{
+    const bool upstreamEmpty = PipelineEmpty();
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    return SealDrainLocked(r, upstreamEmpty, false, false);
+}
+
+CPacketStream::Drain CPacketStream::SealDrainLocked(CStreamReservation r, bool upstreamEmpty,
+                                                     bool stopping, bool atLimit)
+{
+    if ( !(ReservationLocked() == r) || !(m_bClosing & Closing) ) return Drain::Pending;
+    if ( m_UnpublishedClose ) m_Loss.flags |= Header;
+    if ( stopping || m_Loss.FailedTransfer() )
     {
-        return false;
+        m_Loss.Note(stopping ? Cause::Shutdown : Cause::Transfer);
+        m_DrainSealed = true;
+        return Drain::Interrupted;
     }
+    if ( !upstreamEmpty || m_RouterBusy || !empty() || !m_PreCodecBuffer.empty() )
+    {
+        if ( !atLimit ) return Drain::Pending;
+        m_Loss.Note(Cause::Budget);
+        return Drain::Interrupted;
+    }
+    if ( m_UnpublishedClose ) m_Loss.Note(Cause::Unpublished);
 
-    Lock();
-    bool bEmpty = empty();
-    Unlock();
-
-    return bEmpty;
+    // Linearize the last observation with M17 feedback and worker publication.
+    m_DrainSealed = true;
+    return m_UnpublishedClose ? Drain::Unpublished : Drain::Delivered;
 }
 
 // Sum of packets everywhere in this stream's delivery pipeline: base
@@ -323,7 +504,7 @@ size_t CPacketStream::GetPipelineDepth(void)
     CCodecStream *codec;
     Lock();
     depth = size() + m_PreCodecBuffer.size();
-    codec = m_CodecStream;
+    codec = m_bOpen ? m_CodecStream : nullptr;
     Unlock();
 
     if ( codec != NULL )

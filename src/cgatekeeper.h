@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 07/11/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -25,6 +28,7 @@
 #ifndef cgatekeeper_h
 #define cgatekeeper_h
 
+#include "cstopwait.h"
 #include <atomic>
 #include "main.h"
 #include "ccallsign.h"
@@ -98,6 +102,7 @@ public:
     // init & clode
     bool Init(void);
     void Close(void);
+    void RequestStop() { m_Stop.RequestStop(); }
 
     // authorizations
     bool MayLink(const CCallsign &, const CIp &, int, char * = NULL);
@@ -143,7 +148,7 @@ protected:
     CPeerCallsignList   m_PeerList;
 
     // thread
-    std::atomic<bool>   m_bStopThread;
+    CStopWait          m_Stop;
     std::thread         *m_pThread;
 
     // loop detection

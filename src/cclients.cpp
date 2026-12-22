@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -70,7 +69,7 @@ void CClients::CancelEndpointEcho(const CIp &ip, int protocol)
         if (!client->IsPeer()) client->CancelEcho();
 }
 
-void CClients::AddClient(CClient *client)
+bool CClients::AddClient(CClient *client)
 {
     CancelEndpointEcho(client->GetIp(), client->GetProtocol());
 
@@ -85,7 +84,7 @@ void CClients::AddClient(CClient *client)
         {
             m_Clients[i]->Alive();
             // delete new one
-            delete client;
+            if ( client != m_Clients[i] ) delete client;
             //std::cout << "Refreshing existing client " << m_Clients[i]->GetCallsign() << " at " << m_Clients[i]->GetIp() << std::endl;
         }
     }
@@ -110,6 +109,7 @@ void CClients::AddClient(CClient *client)
         // notify
         g_Reflector.OnClientsChanged();
     }
+    return !found;
 }
 
 void CClients::RemoveClient(CClient *client)
@@ -147,6 +147,7 @@ void CClients::RemoveClient(CClient *client)
                     std::cout << " on module " << client->GetReflectorModule();
                 }
                 std::cout << std::endl;
+                g_Reflector.ForgetClient(client);
                 delete m_Clients[i];
                 m_Clients.erase(m_Clients.begin()+i);
                 found = true;

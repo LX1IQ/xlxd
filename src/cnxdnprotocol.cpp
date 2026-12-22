@@ -4,6 +4,8 @@
 //
 //  Created for NXDN Reflector peering support
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -124,8 +126,6 @@ void CNxdnProtocol::RxTask(void)
                 // path uses. The deferred values are captured under the
                 // Peers lock and consumed below the ReleasePeers call.
                 CDvHeaderPacket *deferredHeader = NULL;
-                uint16_t deferredSrcId = 0;
-                uint16_t deferredDstId = 0;
 
                 // find the peer
                 CPeers *peers = g_Reflector.GetPeers();
@@ -176,13 +176,6 @@ void CNxdnProtocol::RxTask(void)
                             }
                         }
                         g_NxdnIdDir.Unlock();
-                        // get the module this peer is linked to
-                        char module = ' ';
-                        if ( peer->GetNbClients() > 0 )
-                        {
-                            module = peer->GetClient(0)->GetReflectorModule();
-                        }
-
                         // RPT1 uses the caller's own callsign with 'B' — matches
                         // the D-Star hotspot convention (DVAP/Pi-Star/MMDVM/openSPOT
                         // all stamp RPT1 as "<user> B"). This makes cross-mode
@@ -194,14 +187,6 @@ void CNxdnProtocol::RxTask(void)
                         CCallsign rpt2 = m_ReflectorCallsign;
                         rpt2.SetModule('G');
 
-                        // Reset YSF subpacket ID counter for new stream
-                        int iModId = g_Reflector.GetModuleIndex(module);
-                        if ( iModId >= 0 && iModId < NB_OF_MODULES )
-                        {
-                            std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-                            m_StreamsCache[iModId].m_uiYsfSubId = 0;
-                        }
-
                         // create header packet
                         CDvHeaderPacket *header = new CDvHeaderPacket(csMY, CCallsign("CQCQCQ"), rpt1, rpt2, uiStreamId, 0);
 
@@ -209,21 +194,20 @@ void CNxdnProtocol::RxTask(void)
                         // block check happens after Peers is released.
                         // See the deferredHeader declaration above.
                         deferredHeader = header;
-                        deferredSrcId = uiSrcId;
-                        deferredDstId = uiDstId;
                     }
                     else if ( uiFlags & NXDN_FLAG_TRAILER )
                     {
                         // end of transmission
                         // find the stream
-                        CPacketStream *stream = GetStream(uiStreamId);
-                        if ( stream != NULL )
+                        CStreamReservation stream = GetStream(uiStreamId);
+                        if ( stream )
                         {
                             // create last frame packet with empty AMBE data
                             // Defer the OnDvLastFramePacketIn call until after peers lock is released
                             uint8 uiAmbe[AMBE_SIZE];
                             ::memset(uiAmbe, 0x00, sizeof(uiAmbe));
                             deferredLastFrame = new CDvLastFramePacket(uiAmbe, uiStreamId, (uint8)0, (uint8)0, (uint8)0);
+                            deferredLastFrame->SetDeferredReservation(stream);
                         }
                         // Drop the IP→sid mapping unconditionally — the next
                         // header from this source allocates fresh. NXDN radios
@@ -248,31 +232,12 @@ void CNxdnProtocol::RxTask(void)
                             CYsfUtils::AdjustAmbeGain(ambes[j], gain);
                         }
 
-                        // Get the module to find the frame counter
-                        int iModId = -1;
-                        if ( peer->GetNbClients() > 0 )
-                        {
-                            char module = peer->GetClient(0)->GetReflectorModule();
-                            iModId = g_Reflector.GetModuleIndex(module);
-                        }
-
-                        // Send all 4 frames with properly cycling YSF IDs
-                        // YSF needs: PacketId cycles 0-7, SubId cycles 0-4, FrameId for net frame counter
+                        // Leave the YSF numbers undefined, as DMR, P25 and M17 do.
+                        // The stream numbers each frame when it accepts it, so
+                        // audio of a refused or waiting peer never counts.
                         for (int i = 0; i < 4; i++)
                         {
-                            uint8 ysfSubId = 0;
-                            uint8 ysfPacketId = 0;
-                            uint8 ysfFrameId = 0;
-                            if ( iModId >= 0 && iModId < NB_OF_MODULES )
-                            {
-                                std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-                                uint16 currentPid = m_StreamsCache[iModId].m_uiYsfSubId;
-                                ysfSubId = currentPid % 5;
-                                ysfPacketId = (currentPid / 5) % 8;
-                                ysfFrameId = (((currentPid / 5) + 1) & 0x7FU) << 1;
-                                m_StreamsCache[iModId].m_uiYsfSubId++;
-                            }
-                            CDvFramePacket *frame = new CDvFramePacket(ambes[i], uiStreamId, ysfPacketId, ysfSubId, ysfFrameId);
+                            CDvFramePacket *frame = new CDvFramePacket(ambes[i], uiStreamId, (uint8)0xFF, (uint8)0xFF, (uint8)0xFF);
                             OnDvFramePacketIn(frame, &Ip);
                         }
                     }
@@ -297,8 +262,7 @@ void CNxdnProtocol::RxTask(void)
                     }
                     else
                     {
-                        OnDvHeaderPacketIn(deferredHeader, Ip,
-                                           deferredSrcId, deferredDstId);
+                        OnDvHeaderPacketIn(deferredHeader, Ip);
                     }
                 }
 
@@ -425,7 +389,7 @@ void CNxdnProtocol::TxTask(void)
 ////////////////////////////////////////////////////////////////////////////////////////
 // streams helpers
 
-bool CNxdnProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip, uint16_t srcId, uint16_t dstId)
+bool CNxdnProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
 {
     bool newstream = false;
 
@@ -436,8 +400,8 @@ bool CNxdnProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip, u
     }
 
     // find the stream (match on both StreamId and IP to avoid false matches)
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         CCallsign via(Header->GetRpt1Callsign());
@@ -472,27 +436,21 @@ bool CNxdnProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip, u
             // Header into the router queue, where the router thread may delete it
             myCallsign = Header->GetMyCallsign();
             rpt2Callsign = Header->GetRpt2Callsign();
-            CDvHeaderPacket headerCopy(*Header);
-            int iModId = g_Reflector.GetModuleIndex(Header->GetRpt2Module());
 
             // try to open the stream
-            if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+            stream = g_Reflector.OpenStream(Header, client);
+            if ( stream )
             {
                 // keep the handle — Header ownership transferred to stream
                 m_Streams.push_back(stream);
                 newstream = true;
                 Header = NULL;
 
-                // cache stream info under slot lock (TX thread reads these)
-                if ( iModId >= 0 && iModId < NB_OF_MODULES )
-                {
-                    std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-                    m_StreamsCache[iModId].m_dvHeader = headerCopy;
-                    m_StreamsCache[iModId].m_uiSrcId = srcId;
-                    m_StreamsCache[iModId].m_uiDstId = dstId;
-                }
+                // The cached header and IDs are left alone here: the previous
+                // transmission may still be queued. HandleQueue sets ours
+                // when our header is sent.
             }
-            else if ( g_Reflector.TryLateEntry(Header, client) )
+            else if ( Header != NULL && g_Reflector.TryLateEntry(Header, client) )
             {
                 Header = NULL;  // ownership transferred
             }
@@ -516,7 +474,7 @@ bool CNxdnProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip, u
     else
     {
         // stream already open - tickle it
-        stream->Tickle();
+        stream->Tickle(stream);
         delete Header;
     }
 
@@ -578,6 +536,8 @@ void CNxdnProtocol::HandleQueue(void)
         // capture owner and shared fields under slot lock, snapshot for send loops
         CIp ownerIpCopy;
         bool hasOwner = false;
+        CIp senderIpCopy;
+        const CIp *sender = NULL;   // set only on a same-SID collision
         uint16_t srcIdCopy = 0;
         uint16_t dstIdCopy = 0;
         {
@@ -585,8 +545,14 @@ void CNxdnProtocol::HandleQueue(void)
 
             if ( packet->IsDvHeader() )
             {
-                // capture owner IP at header time and store in cache
-                m_StreamsCache[iModId].m_bHasOwner = false;
+                // capture owner IP at header time and store in cache.
+                // The header goes on the wire, so decide before sending it.
+                auto &cache = m_StreamsCache[iModId];
+                cache.m_dvHeader = (const CDvHeaderPacket &)*packet;
+                const auto &origin = cache.m_dvHeader.GetOrigin();
+                const bool stamped = origin.hasOwner && origin.generation &&
+                    origin.module == packet->GetModuleId() && origin.streamId == packet->GetStreamId();
+                cache.m_Owner = CNxdnStreamCacheItem::None;
                 CPacketStream *stream = g_Reflector.GetStream(packet->GetModuleId());
                 if ( stream != NULL )
                 {
@@ -596,16 +562,32 @@ void CNxdnProtocol::HandleQueue(void)
                         const CIp *ownerIp = stream->GetOwnerIp();
                         if ( ownerIp != NULL )
                         {
-                            m_StreamsCache[iModId].m_OwnerIp = *ownerIp;
-                            m_StreamsCache[iModId].m_bHasOwner = true;
+                            cache.m_OwnerIp = *ownerIp;
+                            cache.m_Owner = CNxdnStreamCacheItem::Live;
+                            // A successor reused this SID before our header was
+                            // consumed. Exclude both it and the stamped sender.
+                            if ( stamped && stream->ReservationLocked().generation != origin.generation &&
+                                 !(*ownerIp == CIp(&origin.endpoint)) )
+                                cache.m_Owner = CNxdnStreamCacheItem::Collision;
                         }
                     }
                     stream->Unlock();
                 }
+                if ( stamped && cache.m_Owner == CNxdnStreamCacheItem::None )
+                {
+                    // The opening has retired. Still never send it to its sender.
+                    *cache.m_OwnerIp.GetSockAddr() = origin.endpoint;
+                    cache.m_Owner = CNxdnStreamCacheItem::SenderOnly;
+                }
             }
 
-            hasOwner = m_StreamsCache[iModId].m_bHasOwner;
+            hasOwner = m_StreamsCache[iModId].m_Owner != CNxdnStreamCacheItem::None;
             ownerIpCopy = m_StreamsCache[iModId].m_OwnerIp;
+            if ( m_StreamsCache[iModId].m_Owner == CNxdnStreamCacheItem::Collision )
+            {
+                *senderIpCopy.GetSockAddr() = m_StreamsCache[iModId].m_dvHeader.GetOrigin().endpoint;
+                sender = &senderIpCopy;
+            }
             srcIdCopy = m_StreamsCache[iModId].m_uiSrcId;
             dstIdCopy = m_StreamsCache[iModId].m_uiDstId;
         } // slot lock released
@@ -616,13 +598,11 @@ void CNxdnProtocol::HandleQueue(void)
         if ( packet->IsDvHeader() )
         {
             // resolve NXDN ID outside the slot lock (CallsignToNxdnId acquires NxdnIdDir lock)
-            CDvHeaderPacket headerCopy((const CDvHeaderPacket &)*packet);
-            uint16_t headerSrcId = CallsignToNxdnId(headerCopy.GetMyCallsign());
+            uint16_t headerSrcId = CallsignToNxdnId(((const CDvHeaderPacket &)*packet).GetMyCallsign());
 
-            // update local stream cache under slot lock
+            // update local stream cache under slot lock (header stored above)
             {
                 std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-                m_StreamsCache[iModId].m_dvHeader = headerCopy;
                 m_StreamsCache[iModId].m_uiSrcId = headerSrcId;
                 m_StreamsCache[iModId].m_uiFrameCount = 0;
                 m_StreamsCache[iModId].m_uiPacketCount = 0;
@@ -647,7 +627,7 @@ void CNxdnProtocol::HandleQueue(void)
                 {
                     // Skip if this stream originated from this client (prevent loop)
                     // Full IP:port match — remote hosts may run multiple modes on different ports
-                    if ( hasOwner && ownerIpCopy == client->GetIp() )
+                    if ( (hasOwner && ownerIpCopy == client->GetIp()) || (sender && *sender == client->GetIp()) )
                     {
                         continue;
                     }
@@ -731,7 +711,7 @@ void CNxdnProtocol::HandleQueue(void)
                     {
                         // Skip if this stream originated from this client (prevent loop)
                         // Full IP:port match — remote hosts may run multiple modes on different ports
-                        if ( hasOwner && ownerIpCopy == client->GetIp() )
+                        if ( (hasOwner && ownerIpCopy == client->GetIp()) || (sender && *sender == client->GetIp()) )
                         {
                             continue;
                         }
@@ -765,7 +745,7 @@ void CNxdnProtocol::HandleQueue(void)
                 {
                     // Skip if this stream originated from this client (prevent loop)
                     // Full IP:port match — remote hosts may run multiple modes on different ports
-                    if ( hasOwner && ownerIpCopy == client->GetIp() )
+                    if ( (hasOwner && ownerIpCopy == client->GetIp()) || (sender && *sender == client->GetIp()) )
                     {
                         continue;
                     }
@@ -843,7 +823,7 @@ void CNxdnProtocol::HandleQueue(void)
                     {
                         // Skip if this stream originated from this client (prevent loop)
                         // Full IP:port match — remote hosts may run multiple modes on different ports
-                        if ( hasOwner && ownerIpCopy == client->GetIp() )
+                        if ( (hasOwner && ownerIpCopy == client->GetIp()) || (sender && *sender == client->GetIp()) )
                         {
                             continue;
                         }

@@ -4,6 +4,8 @@
 //
 //  Created for NXDN Reflector peering support
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -42,27 +44,28 @@
 class CNxdnStreamCacheItem
 {
 public:
-    CNxdnStreamCacheItem()      { m_uiSrcId = 0; m_uiDstId = 0; m_uiFrameCount = 0; m_uiPacketCount = 0; m_uiYsfSubId = 0; m_bHasOwner = false; ::memset(m_ambeFrames, 0, sizeof(m_ambeFrames)); }
+    CNxdnStreamCacheItem()      { m_uiSrcId = 0; m_uiDstId = 0; m_uiFrameCount = 0; m_uiPacketCount = 0; m_Owner = None; ::memset(m_ambeFrames, 0, sizeof(m_ambeFrames)); }
     ~CNxdnStreamCacheItem()     {}
 
-    // m_Mutex protects fields shared between RX and TX threads:
-    //   m_uiSrcId, m_uiDstId, m_uiYsfSubId, m_bHasOwner, m_OwnerIp, m_dvHeader
+    // m_Mutex is held for the transmission being sent. Only HandleQueue may
+    // write these, all from the same header: a successor can already have
+    // started while the previous transmission is still queued.
+    //   m_dvHeader, m_uiSrcId, m_uiDstId, m_Owner, m_OwnerIp
     // TX-only fields (no lock needed — only written/read by HandleQueue):
     //   m_ambeFrames, m_uiFrameCount, m_uiPacketCount
     std::mutex      m_Mutex;
 
-    CDvHeaderPacket m_dvHeader;         // shared: written by TX header, read by TX voice/last
-    uint16_t m_uiSrcId;                // shared: written by RX+TX, read by TX
-    uint16_t m_uiDstId;                // shared: written by RX+TX, read by TX
+    CDvHeaderPacket m_dvHeader;         // header being sent: callsigns, sender endpoint, generation
+    uint16_t m_uiSrcId;                // set when the header is sent
+    uint16_t m_uiDstId;                // set when the header is sent (first recipient)
 
     // TX-only: frame buffer for NXDN output (need 4 AMBE frames per NXDN packet)
     uint8_t m_ambeFrames[4][9];
     uint8_t m_uiFrameCount;            // TX-only: outgoing frame buffer counter (0-3)
     uint8_t m_uiPacketCount;           // TX-only: outgoing packet counter (SACCH cycling)
 
-    uint8_t m_uiYsfSubId;              // shared: incoming YSF subpacket ID (0-4)
-    CIp     m_OwnerIp;                 // shared: stream owner IP for echo prevention
-    bool    m_bHasOwner;               // shared: owner flag
+    CIp     m_OwnerIp;                 // endpoint to exclude (echo prevention)
+    enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;
 };
 
 class CNxdnProtocol : public CProtocol
@@ -92,7 +95,7 @@ protected:
     void HandlePeerKeepalives(void);
 
     // stream helpers
-    bool OnDvHeaderPacketIn(CDvHeaderPacket *, const CIp &, uint16_t srcId, uint16_t dstId);
+    bool OnDvHeaderPacketIn(CDvHeaderPacket *, const CIp &);
 
     // packet decoding helpers
     bool IsValidPollPacket(const CBuffer &, CCallsign *, uint16_t *);

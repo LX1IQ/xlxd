@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -66,6 +65,7 @@ static void JoinWithTimeout(std::thread *&t, int timeoutMs, const char *name)
 
     if ( future.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::ready )
     {
+        future.get(); // propagate a failed join before consuming the handle
         delete t;
         t = NULL;
         return;
@@ -127,6 +127,14 @@ bool CProtocol::Init(void)
     m_bStopThread = false;
     m_bStopTxThread = false;
 
+    // done
+    return true;
+}
+
+// Called once every protocol is initialized. The threads read the socket,
+// callsign and timers of the derived class without a lock.
+void CProtocol::StartThreads(void)
+{
     // start RX thread (or legacy single thread for unconverted protocols)
     m_pThread = new std::thread(CProtocol::RxThread, this);
 
@@ -135,9 +143,6 @@ bool CProtocol::Init(void)
     {
         m_pTxThread = new std::thread(CProtocol::TxThread, this);
     }
-
-    // done
-    return true;
 }
 
 void CProtocol::Close(void)
@@ -321,7 +326,7 @@ bool CProtocol::EncodeDvPacket(const CPacket &packet, CBuffer *buffer) const
 // Never put a rejected private transmission into the shared late-entry
 // buffer. Remember its endpoint, since subsequent voice packets may have
 // no module information. Keep only a small, bounded RX history.
-bool CProtocol::TryNativeLateEntry(CDvHeaderPacket *header, CClient *client)
+bool CProtocol::TryNativeLateEntry(CDvHeaderPacket *&header, CClient *client)
 {
     if (!g_Reflector.IsEchoModule(header->GetRpt2Module()))
         return g_Reflector.TryLateEntry(header, client);
@@ -364,8 +369,8 @@ bool CProtocol::DropNativeHeader(const CDvHeaderPacket &header, const CIp &ip)
     }
     g_Reflector.ReleaseClients();
 
-    CPacketStream *current = GetStream(sid, &ip);
-    if ((echo && ordinary) || (current && g_Reflector.IsEchoStream(current) != echo))
+    const CStreamReservation current = GetStream(sid, &ip);
+    if ((echo && ordinary) || (current && g_Reflector.IsEchoStream(current.slot) != echo))
     {
         IgnoreEchoTail(sid, ip);
         return true;
@@ -399,23 +404,10 @@ void CProtocol::OnDvFramePacketIn(CDvFramePacket *Frame, const CIp *Ip)
         delete Frame;
         return;
     }
-    // find the stream
-    CPacketStream *stream = GetStream(Frame->GetStreamId(), Ip);
-    if ( stream == NULL )
-    {
-        // try late entry buffering
-        if ( !g_Reflector.BufferPendingFrame(Frame->GetStreamId(), Frame, EchoSourceProtocol(), Ip) )
-        {
-            delete Frame;
-        }
-    }
-    else
-    {
-        // and push
-        stream->Lock();
-        stream->Push(Frame);
-        stream->Unlock();
-    }
+    const uint16 sid = Frame->GetStreamId();
+    std::unique_ptr<CPacket> packet(Frame);
+    if ( !GetStream(sid, Ip, &packet) )
+        g_Reflector.BufferPendingFrame(sid, packet, EchoSourceProtocol(), Ip);
 }
 
 void CProtocol::OnDvLastFramePacketIn(CDvLastFramePacket *Frame, const CIp *Ip)
@@ -425,94 +417,78 @@ void CProtocol::OnDvLastFramePacketIn(CDvLastFramePacket *Frame, const CIp *Ip)
         delete Frame;
         return;
     }
-    // find the stream
-    CPacketStream *stream = GetStream(Frame->GetStreamId(), Ip);
-    if ( stream == NULL )
+    std::unique_ptr<CPacket> packet(Frame);
+    const uint16 sid = Frame->GetStreamId();
+    const auto deferred = Frame->GetDeferredReservation();
+    auto stream = GetStream(sid, Ip);
+    // NXDN/P25 may have released Peers since capturing this terminal.
+    // Never redirect a bound terminal to another stream or waiting entry.
+    if ( deferred.slot && !(deferred == stream) )
+        return;
+    if ( !stream )
+        stream = g_Reflector.GetPromotedStream(sid, true, EchoSourceProtocol(), Ip);
+    if ( !stream )
+        return;
+
+    g_Reflector.CloseStream(stream, false, std::move(packet));
+    for ( auto it = m_Streams.begin(); it != m_Streams.end(); ++it )
     {
-        // check if this is for a promoted late-entry stream
-        stream = g_Reflector.GetPromotedStream(Frame->GetStreamId(), EchoSourceProtocol(), Ip);
-        if ( stream != NULL )
+        if ( *it == stream )
         {
-            // handle last frame and close the promoted stream
-            HandleStreamLastFrame(stream, Frame);
-            g_Reflector.CloseStream(stream);
-        }
-        else
-        {
-            // check if pending (not yet promoted) — cancel it
-            g_Reflector.CancelPendingEntry(Frame->GetStreamId(), EchoSourceProtocol(), Ip);
-            delete Frame;
+            m_Streams.erase(it);
+            break;
         }
     }
-    else
-    {
-        HandleStreamLastFrame(stream, Frame);
-        g_Reflector.CloseStream(stream);
-
-        // remove from our local stream cache to prevent stale entries
-        // that could cause false Tickle matches on future streams
-        for ( int i = 0; i < m_Streams.size(); i++ )
-        {
-            if ( m_Streams[i] == stream )
-            {
-                m_Streams.erase(m_Streams.begin()+i);
-                break;
-            }
-        }
-    }
-}
-
-void CProtocol::HandleStreamLastFrame(CPacketStream *stream, CDvLastFramePacket *Frame)
-{
-    // Push the last frame into the stream for transcoding and routing.
-    // The drain wait is handled by CloseStream (called by the caller after this
-    // returns) to avoid an ABBA deadlock: the drain loop would hold the stream
-    // lock while calling CCodecStream::IsEmpty (which acquires the codec lock),
-    // while the codec thread holds its lock and tries to acquire the stream lock.
-    stream->Lock();
-    stream->Push(Frame);
-    stream->Unlock();
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // stream handle helpers
 
-CPacketStream *CProtocol::GetStream(uint16 uiStreamId, const CIp *Ip)
+bool CProtocol::SelectLinkedModule(CDvHeaderPacket *Header, const CIp &Ip, int Protocol)
 {
-    CPacketStream *stream = NULL;
+    char linked = ' ';
+    bool several = false;
+    bool named = false;
+    bool trusted = true;
 
-    // find if we have a stream with same streamid in our cache
-    for ( int i = 0; (i < m_Streams.size()) && (stream == NULL); i++ )
+    CClients *clients = g_Reflector.GetClients();
+    int index = -1;
+    CClient *client = NULL;
+    while ( (client = clients->FindNextClient(Ip, Protocol, &index)) != NULL )
     {
-        if ( m_Streams[i]->GetStreamId() == uiStreamId )
-        {
-            // With private echo enabled, both sides of a native collision
-            // must match by endpoint, even if the ordinary stream came first.
-            if (EchoSourceProtocol() != PROTOCOL_NONE)
-            {
-                const CIp *owner = m_Streams[i]->GetOwnerIp();
-                if (Ip && owner && *owner == *Ip) return m_Streams[i];
-                continue;
-            }
-            // if Ip is NULL, accept any stream with matching streamId
-            // otherwise, also check if IP address matches (ignore port, as some
-            // protocols like NXDN may send packets from different source ports)
-            if ( Ip == NULL )
-            {
-                stream = m_Streams[i];
-            }
-            else if ( m_Streams[i]->GetOwnerIp() != NULL )
-            {
-                // Compare only the address part, not the port
-                if ( Ip->GetAddr() == m_Streams[i]->GetOwnerIp()->GetAddr() )
-                {
-                    stream = m_Streams[i];
-                }
-            }
-        }
+        const char module = client->GetReflectorModule();
+        several |= (linked != ' ') && (module != linked);
+        named |= (module == Header->GetRpt2Module());
+        // reflectors may name a module of their own (see cdextraprotocol.h)
+        trusted &= !client->IsPeer() && (client->GetProtocolRevision() != 2);
+        linked = module;
     }
-    // done
-    return stream;
+    g_Reflector.ReleaseClients();
+
+    if ( several )
+    {
+        return named && trusted;
+    }
+    if ( linked != ' ' )
+    {
+        Header->SetRpt2Module(linked);
+    }
+    // an endpoint without a link finds no client when the stream is opened
+    return true;
+}
+
+CStreamReservation CProtocol::GetStream(uint16 sid, const CIp *ip, std::unique_ptr<CPacket> *frame)
+{
+    // With private echo enabled, both sides of a native collision
+    // must match by full endpoint, even if the ordinary stream came first.
+    const bool endpoint = EchoSourceProtocol() != PROTOCOL_NONE;
+    for ( const auto &r : m_Streams )
+    {
+        // Atomic SID is only a cheap filter. Recheck under lock before use.
+        if ( r && r->GetStreamId() == sid && r->MatchInput(r, sid, ip, frame, endpoint) )
+            return r;
+    }
+    return {};
 }
 
 uint16 CProtocol::AllocateGlobalStreamIdNonce(void)
@@ -566,27 +542,33 @@ uint16 CProtocol::AllocateGlobalStreamIdNonce(void)
 
 void CProtocol::CheckStreamsTimeout(void)
 {
-    for ( int i = 0; i < m_Streams.size(); i++ )
+    for ( auto it = m_Streams.begin(); it != m_Streams.end(); )
     {
-        // time out ?
-        m_Streams[i]->Lock();
-        if ( m_Streams[i]->IsExpired() || m_Streams[i]->EchoExpired() )
+        const auto r = *it;
+        bool current = false, expired = false, echoTail = false;
+        uint16 echoSid = 0;
+        CIp echoIp;
+        if ( r )
         {
-            if (m_Streams[i]->IsEchoReserved() && m_Streams[i]->GetOwnerIp())
+            r->Lock();
+            current = r->AcceptsLocked(r);
+            expired = current && (r->IsExpired() || r->EchoExpired());
+            if ( expired && r->IsEchoReserved() && r->GetOwnerIp() )
             {
-                IgnoreEchoTail(m_Streams[i]->GetStreamId(), *m_Streams[i]->GetOwnerIp());
+                echoTail = true;
+                echoSid = r->GetStreamId();
+                echoIp = *r->GetOwnerIp();
             }
-            // yes, close it
-            m_Streams[i]->Unlock();
-            g_Reflector.CloseStream(m_Streams[i]);
-            // and remove it
-            m_Streams.erase(m_Streams.begin()+i);
-            i--;
+            r->Unlock();
         }
+        // Remember an interrupted private recording before it can be closed.
+        if ( echoTail )
+            IgnoreEchoTail(echoSid, echoIp);
+        // A refresh between observation and claim keeps the entry alive.
+        if ( !current || (expired && g_Reflector.CloseStream(r, true)) )
+            it = m_Streams.erase(it);
         else
-        {
-            m_Streams[i]->Unlock();
-        }
+            ++it;
     }
 }
 

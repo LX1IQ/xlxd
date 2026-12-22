@@ -4,6 +4,8 @@
 //
 //  Created by Jean-Luc Deltombe (LX3JL) on 13/04/2017.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 //
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
@@ -28,6 +30,7 @@
 #include <netdb.h>
 #include "creflector.h"
 #include "ctranscoder.h"
+#include <algorithm>
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // define
@@ -70,7 +73,8 @@ CTranscoder::CTranscoder()
 
 CTranscoder::~CTranscoder()
 {
-    Close();
+    // Do not retry a failed coordinator handoff during static destruction.
+    if ( !m_bStopThread && m_Streams.empty() ) Close(nullptr, 0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -112,7 +116,7 @@ bool CTranscoder::Init(void)
     return ok;
 }
 
-void CTranscoder::Close(void)
+bool CTranscoder::Close(CPacketStream *slots, size_t count)
 {
     // stop the transcoder task thread first so it doesn't access
     // streams or socket while we're tearing them down
@@ -127,16 +131,48 @@ void CTranscoder::Close(void)
     // close socket (no more UDP traffic)
     m_Socket.Close();
 
-    // close and delete all codec streams
-    m_Mutex.lock();
+    m_bSocketOpen = false;
+    m_bConnected = false;
+
+    // All producers have exited. Slots are sealed, and workers cannot
+    // mutate installation records. Compare opaque pointers before dereference.
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    size_t matched = 0;
+    for ( size_t i = 0; i < count; ++i )
     {
-        for ( size_t i = 0; i < m_Streams.size(); i++ )
+        CPacketStream &slot = slots[i];
+        CCodecStream *codec = slot.m_CodecStream;
+        if ( slot.m_bClosing || slot.IsOpen() )
         {
-            delete m_Streams[i];
+            std::cerr << "Unsettled module " << i << " generation " << slot.m_Generation << std::endl;
+            return false;
         }
-        m_Streams.clear();
+        if ( !codec ) continue;
+        const auto members = std::count(m_Streams.begin(), m_Streams.end(), codec);
+        if ( members != 1 || !slot.m_Generation ||
+             !(codec->Opening() == CStreamReservation(&slot, slot.m_Generation)) )
+        {
+            std::cerr << "Residual mismatch module " << i << " generation " << slot.m_Generation
+                      << " codec " << codec << " members " << members << std::endl;
+            return false;
+        }
+        ++matched;
     }
-    m_Mutex.unlock();
+    if ( matched != m_Streams.size() )
+    {
+        std::cerr << "Residual mismatch: matched " << matched << " registered " << m_Streams.size() << std::endl;
+        return false;
+    }
+    // A throwing join leaves all slots and registered objects intact.
+    for ( auto *codec : m_Streams )
+        codec->StopWorker();
+    for ( auto *codec : m_Streams )
+    {
+        codec->Opening()->m_CodecStream = nullptr;
+        delete codec;
+    }
+    m_Streams.clear();
+    return true;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -221,7 +257,7 @@ void CTranscoder::Task(void)
 ////////////////////////////////////////////////////////////////////////////////////////
 // manage streams
 
-CCodecStream *CTranscoder::GetStream(CPacketStream *PacketStream, uint8 uiCodecIn)
+CCodecStream *CTranscoder::GetStream(CStreamReservation PacketStream, uint8 uiCodecIn)
 {
     CBuffer     Buffer;
 
@@ -265,7 +301,9 @@ CCodecStream *CTranscoder::GetStream(CPacketStream *PacketStream, uint8 uiCodecI
             // Serialize stream open requests — the shared m_bStreamOpened /
             // m_StreamidOpenStream / m_PortOpenStream fields are single-use,
             // so concurrent callers must wait their turn
-            Lock();
+            std::lock_guard<std::mutex> lock(m_Mutex);
+            if ( m_bStopThread || g_Reflector.IsStopping() )
+                return NULL;
 
             // send openstream request
             m_bStreamOpened = false;
@@ -294,19 +332,43 @@ CCodecStream *CTranscoder::GetStream(CPacketStream *PacketStream, uint8 uiCodecI
             {
                 std::cout << "ambed stream open on port " << m_PortOpenStream << std::endl;
 
-                stream = new CCodecStream(PacketStream, m_StreamidOpenStream, uiCodecIn, uiCodecOut1, uiCodecOut2, uiCodecOut3);
-
-                if ( stream->Init(m_PortOpenStream, ip, m_LocalIp) )
+                const uint16 id = m_StreamidOpenStream;
+                // Register before launching a worker. Vector allocation can
+                // fail only while the provisional object has no live thread.
+                try
                 {
-                    m_Streams.push_back(stream);
+                    std::unique_ptr<CCodecStream> provisional(new CCodecStream(
+                        PacketStream, id, uiCodecIn, uiCodecOut1, uiCodecOut2, uiCodecOut3));
+                    m_Streams.push_back(provisional.get());
+                    stream = provisional.release();
+                    if ( stream->Init(m_PortOpenStream, ip, m_LocalIp) )
+                        return stream;
                 }
-                else
+                catch ( const std::exception &error )
                 {
-                    EncodeClosestreamPacket(&Buffer, stream->GetStreamId());
+                    std::cerr << "Codec startup failed: " << error.what() << std::endl;
+                }
+                bool attempted = false;
+                try
+                {
+                    if ( stream ) stream->StopWorker();
+                    EncodeClosestreamPacket(&Buffer, id);
+                    attempted = true;
                     m_Socket.Send(Buffer, ip, m_uiPort);
-                    delete stream;
-                    stream = NULL;
+                    if ( stream )
+                    {
+                        m_Streams.pop_back();
+                        delete stream;
+                    }
                 }
+                catch (...)
+                {
+                    PacketStream->BlockReuse();
+                    std::cerr << "Codec startup cleanup incomplete: channel " << id
+                              << " generation " << PacketStream.generation
+                              << " notification attempted " << attempted << std::endl;
+                }
+                return nullptr;
             }
             else if ( gotResponse && !m_bStreamOpened )
             {
@@ -317,111 +379,103 @@ CCodecStream *CTranscoder::GetStream(CPacketStream *PacketStream, uint8 uiCodecI
                 std::cout << "ambed openstream timeout" << std::endl;
             }
 
-            Unlock();
         }
     }
     return stream;
 }
 
-void CTranscoder::ReleaseStream(CCodecStream *stream)
+bool CTranscoder::ReleaseStream(CCodecStream *&owner, CStreamReservation opening, bool notify)
 {
-    CBuffer Buffer;
-    
-    if ( stream != NULL )
+    if ( !owner ) return true;
+    bool joined = false, attempted = false;
+    size_t members = 0;
+    try
     {
-        // look for the stream
-        bool found = false;
-        Lock();
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        members = std::count(m_Streams.begin(), m_Streams.end(), owner);
+        if ( members == 1 && opening && owner->Opening() == opening )
         {
-            for ( size_t i = 0; (i < m_Streams.size()) && !found; i++ )
+            CCodecStream *stream = owner;
+            stream->StopWorker();
+            joined = true;
+            if ( notify )
             {
-                // compare object pointers
-                if ( (m_Streams[i]) ==  stream )
-                {
-                    // send close packet, to the AMBEd the stream was
-                    // opened on, even if the address changed since
-                    EncodeClosestreamPacket(&Buffer, m_Streams[i]->GetStreamId());
-                    m_Socket.Send(Buffer, m_Streams[i]->GetIp(), m_uiPort);
-                    
-                    // and close it. Close() sets m_bStopThread on the
-                    // codec stream and joins its Task thread. After
-                    // Close() returns, the codec thread is no longer
-                    // touching any of the stream's stats fields, so
-                    // they're safe to read without locking. (Reading
-                    // them BEFORE Close() would race the still-running
-                    // Task() thread which writes m_uiReturnedPackets,
-                    // m_uiResponseLookupMisses, m_uiUnfilledReleases,
-                    // m_uiOverrunDrops, and the m_TargetMin/Max/Sum/
-                    // Samples set every recompute — none of those are
-                    // atomic.)
-                    m_Streams[i]->Close();
-
-                    // display stats:
-                    //   ping min/avg/max — round-trip time to ambed
-                    //   sent / returned — packets sent to ambed / popped
-                    //                     from jitter (should match)
-                    //   late — ambed responses that arrived after the
-                    //          jitter timer had already released the
-                    //          packet (LAN return-path loss or ambed
-                    //          RTT > current jitter target)
-                    //   unfilled — jitter pops where ambed never
-                    //              responded at all (LAN forward-path
-                    //              loss or ambed offline)
-                    //   jitter min/avg/max — adaptive jitter delay
-                    //                        target the buffer self-tuned
-                    //                        to during the stream (in ms)
-                    //   drops — overrun protection drops (buffer
-                    //           bloated > 1.5x target, oldest packets
-                    //           dropped to recover cadence)
-                    //
-                    // late/unfilled/drops should all be zero in a
-                    // healthy deployment. Non-zero late/unfilled values
-                    // mean some other-mode listeners heard ~20 ms of
-                    // silence per affected frame; D-Star pass-through
-                    // audio is unaffected by either. Non-zero drops
-                    // means a sustained input overrun (bursty source
-                    // exceeding ambed throughput); listeners hear a
-                    // brief cadence stutter per drop.
-                    {
-                        char sz[640];
-                        uint32 sent = m_Streams[i]->GetTotalPackets();
-                        uint32 returned = m_Streams[i]->GetReturnedPackets();
-                        uint32 lookupMisses = m_Streams[i]->GetResponseLookupMisses();
-                        uint32 unfilled = m_Streams[i]->GetUnfilledReleases();
-                        unsigned int jitterMin = m_Streams[i]->GetJitterTargetMin();
-                        unsigned int jitterAvg = m_Streams[i]->GetJitterTargetAvg();
-                        unsigned int jitterMax = m_Streams[i]->GetJitterTargetMax();
-                        uint32 drops = m_Streams[i]->GetOverrunDrops();
-                        // Diagnostic instrumentation — see CCodecStream
-                        // getter comments. peak = max jitter buffer
-                        // occupancy this stream; arrival_max = longest
-                        // admitted source inter-arrival; first/last =
-                        // m_uiTotalPackets at first/last overrun drop.
-                        uint32 peak = m_Streams[i]->GetPeakBufferOccupancy();
-                        uint32 arrivalMax = m_Streams[i]->GetArrivalMaxMs();
-                        uint32 firstDrop = m_Streams[i]->GetFirstDropFrame();
-                        uint32 lastDrop = m_Streams[i]->GetLastDropFrame();
-                        snprintf(sz, sizeof(sz),
-                                "ambed stats (ms) : %.1f/%.1f/%.1f — %d sent, %d returned, "
-                                "%d late, %d unfilled, jitter %u/%u/%u ms, %u drops "
-                                "[peak=%u arrival_max=%ums drops@first=%u/last=%u]",
-                                m_Streams[i]->GetPingMin() * 1000.0,
-                                m_Streams[i]->GetPingAve() * 1000.0,
-                                m_Streams[i]->GetPingMax() * 1000.0,
-                                sent, returned, lookupMisses, unfilled,
-                                jitterMin, jitterAvg, jitterMax, drops,
-                                peak, arrivalMax, firstDrop, lastDrop);
-                        std::cout << sz << std::endl;
-                    }
-
-                    delete m_Streams[i];
-                    m_Streams.erase(m_Streams.begin()+i);
-                    found = true;
-                }
+                CBuffer Buffer;
+                EncodeClosestreamPacket(&Buffer, stream->GetStreamId());
+                attempted = true;
+                m_Socket.Send(Buffer, stream->GetIp(), m_uiPort);
             }
+            stream->Close();
+
+            // display stats:
+            //   ping min/avg/max — round-trip time to ambed
+            //   sent / returned — packets sent to ambed / popped
+            //                     from jitter (should match)
+            //   late — ambed responses that arrived after the
+            //          jitter timer had already released the
+            //          packet (LAN return-path loss or ambed
+            //          RTT > current jitter target)
+            //   unfilled — jitter pops where ambed never
+            //              responded at all (LAN forward-path
+            //              loss or ambed offline)
+            //   jitter min/avg/max — adaptive jitter delay
+            //                        target the buffer self-tuned
+            //                        to during the stream (in ms)
+            //   drops — overrun protection drops (buffer
+            //           bloated > 1.5x target, oldest packets
+            //           dropped to recover cadence)
+            //
+            // late/unfilled/drops should all be zero in a
+            // healthy deployment. Non-zero late/unfilled values
+            // mean some other-mode listeners heard ~20 ms of
+            // silence per affected frame; D-Star pass-through
+            // audio is unaffected by either. Non-zero drops
+            // means a sustained input overrun (bursty source
+            // exceeding ambed throughput); listeners hear a
+            // brief cadence stutter per drop.
+            {
+                char sz[640];
+                uint32 sent = stream->GetTotalPackets();
+                uint32 returned = stream->GetReturnedPackets();
+                uint32 lookupMisses = stream->GetResponseLookupMisses();
+                uint32 unfilled = stream->GetUnfilledReleases();
+                unsigned int jitterMin = stream->GetJitterTargetMin();
+                unsigned int jitterAvg = stream->GetJitterTargetAvg();
+                unsigned int jitterMax = stream->GetJitterTargetMax();
+                uint32 drops = stream->GetOverrunDrops();
+                // Diagnostic instrumentation — see CCodecStream
+                // getter comments. peak = max jitter buffer
+                // occupancy this stream; arrival_max = longest
+                // admitted source inter-arrival; first/last =
+                // m_uiTotalPackets at first/last overrun drop.
+                uint32 peak = stream->GetPeakBufferOccupancy();
+                uint32 arrivalMax = stream->GetArrivalMaxMs();
+                uint32 firstDrop = stream->GetFirstDropFrame();
+                uint32 lastDrop = stream->GetLastDropFrame();
+                snprintf(sz, sizeof(sz),
+                        "ambed stats (ms) : %.1f/%.1f/%.1f — %d sent, %d returned, "
+                        "%d late, %d unfilled, jitter %u/%u/%u ms, %u drops "
+                        "[peak=%u arrival_max=%ums drops@first=%u/last=%u]",
+                        stream->GetPingMin() * 1000.0,
+                        stream->GetPingAve() * 1000.0,
+                        stream->GetPingMax() * 1000.0,
+                        sent, returned, lookupMisses, unfilled,
+                        jitterMin, jitterAvg, jitterMax, drops,
+                        peak, arrivalMax, firstDrop, lastDrop);
+                std::cout << sz << std::endl;
+            }
+
+            m_Streams.erase(std::find(m_Streams.begin(), m_Streams.end(), stream));
+            owner = nullptr;
+            delete stream;
+            return true;
         }
-        Unlock();
     }
+    catch (...) {} // Never repeat a possibly completed notification.
+    std::cerr << "Codec release incomplete: slot " << opening.slot << " generation "
+              << opening.generation << " codec " << owner << " members " << members
+              << " joined " << joined << " notification attempted " << attempted << std::endl;
+    return false;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////

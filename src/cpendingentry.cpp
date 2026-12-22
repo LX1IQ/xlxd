@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -38,7 +37,7 @@ CPendingEntry::CPendingEntry()
     m_Header = NULL;
     m_Client = NULL;
     m_uiStreamId = 0;
-    m_PromotedStream = NULL;
+    m_PromotedStream = {};
 }
 
 CPendingEntry::~CPendingEntry()
@@ -60,7 +59,7 @@ void CPendingEntry::Set(CDvHeaderPacket *header, CClient *client)
     m_uiStreamId = header->GetStreamId();
     m_SourceProtocol = client->GetProtocol();
     m_SourceIp = client->GetIp();
-    m_PromotedStream = NULL;
+    m_PromotedStream = {};
     m_CreatedTime.Now();
 }
 
@@ -75,7 +74,7 @@ void CPendingEntry::Clear(void)
     m_State = INACTIVE;
     m_Client = NULL;
     m_uiStreamId = 0;
-    m_PromotedStream = NULL;
+    m_PromotedStream = {};
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -83,13 +82,14 @@ void CPendingEntry::Clear(void)
 
 bool CPendingEntry::IsExpired(void) const
 {
-    return (m_CreatedTime.DurationSinceNow() > PENDING_TIMEOUT);
+    return (m_State == BUFFERING || m_State == HEADER_ONLY) &&
+           (m_CreatedTime.DurationSinceNow() > PENDING_TIMEOUT);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // frame buffering
 
-bool CPendingEntry::BufferFrame(CPacket *frame)
+bool CPendingEntry::BufferFrame(std::unique_ptr<CPacket> &frame)
 {
     if ( m_State != BUFFERING )
     {
@@ -102,7 +102,8 @@ bool CPendingEntry::BufferFrame(CPacket *frame)
         return false;
     }
 
-    m_Frames.push_back(frame);     // take ownership
+    m_Frames.push_back(frame.get());
+    frame.release();
     return true;
 }
 
@@ -115,13 +116,14 @@ void CPendingEntry::TransitionToHeaderOnly(void)
 ////////////////////////////////////////////////////////////////////////////////////////
 // promotion
 
-void CPendingEntry::Promote(CPacketStream *stream)
+void CPendingEntry::Promote(CStreamReservation stream)
 {
+    m_Client = nullptr; // The slot now holds the only client borrow.
     m_PromotedStream = stream;
     m_State = PROMOTED;
 }
 
-void CPendingEntry::ReplayInto(CPacketStream *stream)
+void CPendingEntry::ReplayInto(CStreamReservation stream)
 {
     // Replay at half normal spacing (10ms instead of 20ms) so we catch up
     // gradually rather than dumping all frames at once
@@ -129,11 +131,12 @@ void CPendingEntry::ReplayInto(CPacketStream *stream)
 
     while ( !m_Frames.empty() )
     {
-        CPacket *frame = m_Frames.front();
+        std::unique_ptr<CPacket> frame(m_Frames.front());
         m_Frames.pop_front();
 
         stream->Lock();
-        stream->Push(frame);       // ownership transferred to stream
+        if ( stream->AcceptsLocked(stream) )
+            stream->Push(std::move(frame));
         stream->Unlock();
 
         // pace the replay if more frames remain

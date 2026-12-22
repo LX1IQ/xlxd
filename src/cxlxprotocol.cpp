@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 28/01/2016.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -423,6 +425,7 @@ void CXlxProtocol::HandlePeerLinks(void)
     {
         peers->RemovePeer(toRemove[i]);
     }
+    g_Reflector.ReleasePeers();
 
     // check if all XLX peers listed by gatekeeper are connected
     // if not, connect or reconnect
@@ -443,19 +446,22 @@ void CXlxProtocol::HandlePeerLinks(void)
             continue;
         }
 
-        if ( peers->FindPeer(item->GetCallsign(), PROTOCOL_XLX) == NULL )
+        // only this thread adds XLX peers. Never resolve under the Peers lock
+        const bool linked = (g_Reflector.GetPeers()->FindPeer(item->GetCallsign(), PROTOCOL_XLX) != NULL);
+        g_Reflector.ReleasePeers();
+        if ( !linked )
         {
             // resolve peer's IP in case it's dynamic
             item->ResolveIp();
+            // the reply is checked against this address
+            g_GateKeeper.GetPeerList()->UpdateIp(*item);
+            g_GateKeeper.ReleasePeerList();
             // send connect packet to re-initiate peer link
             EncodeConnectPacket(&buffer, item->GetModules());
             m_Socket.Send(buffer, item->GetIp(), XLX_PORT);
             std::cout << "Sending connect packet to XLX peer " << item->GetCallsign() << " @ " << item->GetIp() << " for modules " << item->GetModules() << std::endl;
         }
     }
-
-    // done
-    g_Reflector.ReleasePeers();
 }
 
 
@@ -484,8 +490,8 @@ bool CXlxProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     Header->SetRemotePeerOrigin();
 
     // find the stream (match on both StreamId and IP to avoid false matches)
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         // find this client
@@ -498,7 +504,8 @@ bool CXlxProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
             peer = client->GetCallsign();
 
             // and try to open the stream
-            if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+            stream = g_Reflector.OpenStream(Header, client);
+            if ( stream )
             {
                 // keep the handle
                 m_Streams.push_back(stream);
@@ -508,7 +515,7 @@ bool CXlxProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
                 // our local so the end-of-function cleanup doesn't double-free.
                 Header = NULL;
             }
-            else if ( g_Reflector.TryLateEntry(Header, client) )
+            else if ( Header != NULL && g_Reflector.TryLateEntry(Header, client) )
             {
                 Header = NULL;  // ownership transferred
                 // NOT setting lastheard here — matches pre-squash behavior,
@@ -542,7 +549,7 @@ bool CXlxProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
         // long transmissions through XLX peers keep their heard-list
         // timestamp fresh. Hearing() deduplicates via CUser::operator==
         // and falls through to HeardNow() on the existing entry.
-        stream->Tickle();
+        stream->Tickle(stream);
         lastheard = true;
     }
 

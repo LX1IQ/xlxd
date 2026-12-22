@@ -117,7 +117,7 @@ CDvHeaderPacket::CDvHeaderPacket(const CCallsign &my, const CCallsign &ur, const
 // copy constructor
 
 CDvHeaderPacket::CDvHeaderPacket(const CDvHeaderPacket &Header)
-: CPacket(Header)
+: CPacket(Header), m_Origin(Header.m_Origin)
 {
     m_uiFlag1 = Header.m_uiFlag1;
     m_uiFlag2 = Header.m_uiFlag2;

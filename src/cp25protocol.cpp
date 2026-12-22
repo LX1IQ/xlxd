@@ -4,6 +4,8 @@
 //
 //  Created for P25 Reflector peering support
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -338,41 +340,86 @@ void CP25Protocol::OnLduPacketIn(const CBuffer &Buffer, const CIp &Ip, bool isFi
 
     int iModId = g_Reflector.GetModuleIndex(module);
 
-    // Store source/dest IDs if we got them (under slot lock — TX thread reads these)
-    if ( iModId >= 0 && iModId < NB_OF_MODULES )
+    // Store source/dest IDs if we got them (under slot lock — TX thread reads these).
+    // Only the transmission being sent may change them: a refused or waiting
+    // station, or a successor whose header is still queued, must not. The
+    // generation separates two transmissions that reuse one stream-id, which
+    // happens when a TDU is lost and the mapping survives the timeout.
+    if ( iModId >= 0 && iModId < NB_OF_MODULES && (srcId != 0 || dstId != 0) )
     {
-        if ( srcId != 0 || dstId != 0 )
+        CP25StreamCacheItem &cache = m_StreamsCache[iModId];
+        uint64_t generation = 0;
         {
-            std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-            if ( srcId != 0 )
-                m_StreamsCache[iModId].m_uiSrcId = srcId;
-            if ( dstId != 0 )
-                m_StreamsCache[iModId].m_uiDstTg = dstId;
+            std::lock_guard<std::mutex> lock(cache.m_Mutex);
+            const auto &origin = cache.m_dvHeader.GetOrigin();
+            if ( origin.hasOwner && cache.m_dvHeader.GetStreamId() == (uint16)uiStreamId &&
+                 CIp(&origin.endpoint) == Ip )
+            {
+                generation = origin.generation;
+            }
+        }
+        if ( generation != 0 )
+        {
+            CStreamReservation current = GetStream(uiStreamId, &Ip);
+            if ( !current )
+            {
+                current = g_Reflector.GetPromotedStream((uint16)uiStreamId, false);
+            }
+
+            // the TX thread may have taken the next header in between
+            std::lock_guard<std::mutex> lock(cache.m_Mutex);
+            if ( current.generation == generation &&
+                 cache.m_dvHeader.GetOrigin().generation == generation )
+            {
+                if ( srcId != 0 )
+                    cache.m_uiSrcId = srcId;
+                if ( dstId != 0 )
+                    cache.m_uiDstTg = dstId;
+            }
         }
     }
 
-    // Check if this is LDU1 voice 1 (0x62) - start of new transmission
-    if ( cmd == P25_REC_LDU1_VOICE1 )
-    {
-        // Check if we need to start a new stream
-        CPacketStream *stream = GetStream(uiStreamId);
-        if ( stream == NULL && iModId >= 0 && iModId < NB_OF_MODULES )
-        {
-            // Defer header creation until Voice5 (0x66) when source ID arrives
-            std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-            m_StreamsCache[iModId].ClearPendingFrames();
-            m_StreamsCache[iModId].m_bPendingHeader = true;
-            m_StreamsCache[iModId].m_uiPendingStreamId = uiStreamId;
-            m_StreamsCache[iModId].m_PendingIp = Ip;
-        }
-    }
-
-    // If we're deferring header creation, buffer this frame
+    // LDU1 voice 1 (0x62) without an open stream starts a transmission. The
+    // header is deferred until Voice5 (0x66), when the source ID arrives, and
+    // this station's frames are buffered until then. Other stations on the
+    // module are not affected.
     bool isPending = false;
     if ( iModId >= 0 && iModId < NB_OF_MODULES )
     {
-        std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-        isPending = m_StreamsCache[iModId].m_bPendingHeader;
+        if ( cmd == P25_REC_LDU1_VOICE1 && !GetStream(uiStreamId) )
+        {
+            // Voice5 of the previous cycle was lost if frames are still held.
+            // A waiting or promoted station needs them, so they are passed on
+            // in order. Without such an entry they are dropped there.
+            std::vector<CDvFramePacket *> previous;
+            {
+                std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
+                m_StreamsCache[iModId].TakePendingFrames((uint16)uiStreamId, &previous);
+                if ( m_StreamsCache[iModId].m_PendingFrames.size() + P25_PENDING_START_FRAMES > P25_PENDING_FRAMES_MAX )
+                {
+                    // No room for a whole start. Frames left behind by stations
+                    // that disappeared must not keep others from starting.
+                    m_StreamsCache[iModId].ClearPendingFrames();
+                }
+            }
+            for ( size_t i = 0; i < previous.size(); i++ )
+            {
+                OnDvFramePacketIn(previous[i], &Ip);
+            }
+            isPending = true;
+        }
+        else
+        {
+            std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
+            isPending = m_StreamsCache[iModId].HasPendingFrames((uint16)uiStreamId);
+        }
+    }
+
+    // Without a mapping the stream-id is only a hash of the endpoint and could
+    // equal the stream-id of another waiting station.
+    if ( isPending && !HasActiveStreamIdForSource(Ip) )
+    {
+        isPending = false;
     }
 
     if ( isPending )
@@ -410,8 +457,7 @@ void CP25Protocol::OnLduPacketIn(const CBuffer &Buffer, const CIp &Ip, bool isFi
             std::vector<CDvFramePacket *> pendingCopy;
             {
                 std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-                pendingCopy.swap(m_StreamsCache[iModId].m_PendingFrames);
-                m_StreamsCache[iModId].m_bPendingHeader = false;
+                m_StreamsCache[iModId].TakePendingFrames((uint16)uiStreamId, &pendingCopy);
             }
 
             // Per-callsign loop block. P25 has no MayTransmit call in
@@ -456,9 +502,9 @@ void CP25Protocol::OnLduPacketIn(const CBuffer &Buffer, const CIp &Ip, bool isFi
         }
         else
         {
-            // Buffer this frame until we get the source ID (cap at 36 to prevent unbounded growth)
+            // Buffer this frame until we get the source ID (capped to prevent unbounded growth)
             std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-            if ( m_StreamsCache[iModId].m_PendingFrames.size() < 36 )
+            if ( m_StreamsCache[iModId].m_PendingFrames.size() < P25_PENDING_FRAMES_MAX )
             {
                 CDvFramePacket *frame = new CDvFramePacket(uiStreamId, uiImbe);
                 m_StreamsCache[iModId].m_PendingFrames.push_back(frame);
@@ -485,26 +531,38 @@ void CP25Protocol::OnTerminatorPacketIn(const CIp &Ip)
 
     if ( peer != NULL )
     {
-        // Clean up any pending header state
+        // Only a TDU that ends an active mapping may touch waiting state.
+        // A repeated TDU resolves to a hash of the endpoint instead.
+        const bool active = HasActiveStreamIdForSource(Ip);
+        uint32 uiStreamId = LookupStreamIdForSource(Ip);
+
+        // Take this station's frames that still wait for a source ID
+        std::vector<CDvFramePacket *> previous;
         char module = ' ';
         if ( peer->GetNbClients() > 0 )
         {
             module = peer->GetClient(0)->GetReflectorModule();
         }
         int iModId = g_Reflector.GetModuleIndex(module);
-        if ( iModId >= 0 && iModId < NB_OF_MODULES )
+        if ( active && iModId >= 0 && iModId < NB_OF_MODULES )
         {
             std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-            m_StreamsCache[iModId].ClearPendingFrames();
+            m_StreamsCache[iModId].TakePendingFrames((uint16)uiStreamId, &previous);
         }
 
-        uint32 uiStreamId = LookupStreamIdForSource(Ip);
-        CPacketStream *stream = GetStream(uiStreamId);
-        if ( stream != NULL )
+        // Without a stream of our own the station may be waiting for late entry
+        // or already be promoted. OnDvLastFramePacketIn cancels or closes that
+        // entry, so the ending is passed on unbound, as YSF does.
+        CStreamReservation stream = GetStream(uiStreamId);
+        if ( stream || active )
         {
             uint8 emptyImbe[P25_IMBE_SIZE];
             ::memset(emptyImbe, 0, sizeof(emptyImbe));
             CDvLastFramePacket *lastFrame = new CDvLastFramePacket(emptyImbe, uiStreamId, (uint8)0, (uint8)0, (uint8)0);
+            if ( stream )
+            {
+                lastFrame->SetDeferredReservation(stream);
+            }
 
             // Drop the IP→sid mapping unconditionally — the next
             // start-of-transmission (LDU1 Voice1) from this source will
@@ -514,6 +572,15 @@ void CP25Protocol::OnTerminatorPacketIn(const CIp &Ip)
             ReleaseStreamIdForSource(Ip);
 
             g_Reflector.ReleasePeers();
+
+            // A waiting or promoted station can end while frames are held.
+            // Pass them on before the ending. Without such an entry they are
+            // dropped there. Frames are only held under an active mapping, so
+            // this branch always takes them.
+            for ( size_t i = 0; i < previous.size(); i++ )
+            {
+                OnDvFramePacketIn(previous[i], &Ip);
+            }
             OnDvLastFramePacketIn(lastFrame, &Ip);
             return;
         }
@@ -532,8 +599,8 @@ bool CP25Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     bool newstream = false;
 
     // find the stream (match on both StreamId and IP to avoid false matches)
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         CCallsign via(Header->GetRpt1Callsign());
@@ -570,14 +637,15 @@ bool CP25Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
             rpt2Callsign = Header->GetRpt2Callsign();
 
             // try to open the stream
-            if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+            stream = g_Reflector.OpenStream(Header, client);
+            if ( stream )
             {
                 // keep the handle — Header ownership transferred to stream
                 m_Streams.push_back(stream);
                 newstream = true;
                 Header = NULL;
             }
-            else if ( g_Reflector.TryLateEntry(Header, client) )
+            else if ( Header != NULL && g_Reflector.TryLateEntry(Header, client) )
             {
                 Header = NULL;  // ownership transferred
             }
@@ -601,7 +669,7 @@ bool CP25Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     else
     {
         // stream already open - tickle it
-        stream->Tickle();
+        stream->Tickle(stream);
         delete Header;
     }
 
@@ -676,14 +744,20 @@ void CP25Protocol::HandleQueue(void)
 
         // capture owner under slot lock, snapshot for send loops
         CIp ownerIpCopy;
+        CIp senderIpCopy;
         bool hasOwner = false;
+        bool hasSender = false;     // set only on a same-SID collision
         {
             std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
+            CP25StreamCacheItem &cache = m_StreamsCache[iModId];
 
             if ( packet->IsDvHeader() )
             {
                 // capture owner IP from the live stream at header time
-                m_StreamsCache[iModId].m_bHasOwner = false;
+                const auto &origin = ((const CDvHeaderPacket *)packet)->GetOrigin();
+                const bool stamped = origin.hasOwner && origin.generation &&
+                    origin.module == packet->GetModuleId() && origin.streamId == packet->GetStreamId();
+                cache.m_Owner = CP25StreamCacheItem::None;
                 CPacketStream *stream = g_Reflector.GetStream(packet->GetModuleId());
                 if ( stream != NULL )
                 {
@@ -693,16 +767,32 @@ void CP25Protocol::HandleQueue(void)
                         const CIp *ownerIp = stream->GetOwnerIp();
                         if ( ownerIp != NULL )
                         {
-                            m_StreamsCache[iModId].m_OwnerIp = *ownerIp;
-                            m_StreamsCache[iModId].m_bHasOwner = true;
+                            cache.m_OwnerIp = *ownerIp;
+                            cache.m_Owner = CP25StreamCacheItem::Live;
+                            // A successor reused this SID before our header was
+                            // consumed. Exclude both it and the stamped sender.
+                            if ( stamped && stream->ReservationLocked().generation != origin.generation &&
+                                 !(*ownerIp == CIp(&origin.endpoint)) )
+                                cache.m_Owner = CP25StreamCacheItem::Collision;
                         }
                     }
                     stream->Unlock();
                 }
+                if ( stamped && cache.m_Owner == CP25StreamCacheItem::None )
+                {
+                    // The opening has retired. Still never send it to its sender.
+                    *cache.m_OwnerIp.GetSockAddr() = origin.endpoint;
+                    cache.m_Owner = CP25StreamCacheItem::SenderOnly;
+                }
             }
 
-            hasOwner = m_StreamsCache[iModId].m_bHasOwner;
-            ownerIpCopy = m_StreamsCache[iModId].m_OwnerIp;
+            hasOwner = cache.m_Owner != CP25StreamCacheItem::None;
+            ownerIpCopy = cache.m_OwnerIp;
+            if ( cache.m_Owner == CP25StreamCacheItem::Collision && !packet->IsDvHeader() )
+            {
+                *senderIpCopy.GetSockAddr() = cache.m_dvHeader.GetOrigin().endpoint;
+                hasSender = true;
+            }
         } // slot lock released
 
         // encode and send to P25 peers
@@ -763,7 +853,8 @@ void CP25Protocol::HandleQueue(void)
                 {
                     // Skip if this stream originated from this client (prevent loop)
                     // Full IP:port match — remote hosts may run multiple modes on different ports
-                    if ( hasOwner && ownerIpCopy == client->GetIp() )
+                    if ( (hasOwner && ownerIpCopy == client->GetIp()) ||
+                         (hasSender && senderIpCopy == client->GetIp()) )
                     {
                         continue;
                     }
@@ -810,7 +901,8 @@ void CP25Protocol::HandleQueue(void)
                 {
                     // Skip if this stream originated from this client (prevent loop)
                     // Full IP:port match — remote hosts may run multiple modes on different ports
-                    if ( hasOwner && ownerIpCopy == client->GetIp() )
+                    if ( (hasOwner && ownerIpCopy == client->GetIp()) ||
+                         (hasSender && senderIpCopy == client->GetIp()) )
                     {
                         continue;
                     }

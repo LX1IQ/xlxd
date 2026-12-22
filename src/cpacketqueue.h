@@ -25,6 +25,7 @@
 #ifndef cpacketqueue_h
 #define cpacketqueue_h
 
+#include <memory>
 #include "cpacket.h"
 #include "cclient.h"
 
@@ -44,6 +45,13 @@ public:
     // destructor
     ~CPacketQueue() {};
     
+    // Caller holds the queue lock. Transfer only after insertion succeeds.
+    void PushOwned(std::unique_ptr<CPacket> packet)
+    {
+        push(packet.get());
+        packet.release();
+    }
+
     // lock
     void Lock()                 { m_Mutex.lock(); }
     void Unlock()               { m_Mutex.unlock(); }

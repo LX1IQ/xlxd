@@ -6,8 +6,8 @@
 //  Copyright © 2016 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //  Copyright 2026 Andy Taylor (MW0MWZ)
 //
-//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
-//  Maintenance and further development of XLX.
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
 //
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
@@ -85,7 +85,7 @@ CPeer::~CPeer()
 
 bool CPeer::operator ==(const CPeer &peer) const
 {
-    bool same = true;
+    bool same = (m_Clients.size() == peer.m_Clients.size());
     
     same &= (peer.m_Callsign == m_Callsign);
     same &= (peer.m_Ip == m_Ip);

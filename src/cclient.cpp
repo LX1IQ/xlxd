@@ -66,7 +66,7 @@ CClient::CClient(const CClient &client)
     m_Callsign = client.m_Callsign;
     m_Ip = client.m_Ip;
     m_ReflectorModule = client.m_ReflectorModule;
-    m_ModuleMastered = client.m_ModuleMastered;
+    m_ModuleMastered = client.m_ModuleMastered.load();
     m_LastKeepaliveTime = client.m_LastKeepaliveTime;
     m_ConnectTime = client.m_ConnectTime;
     m_LastHeardTime = client.m_LastHeardTime;

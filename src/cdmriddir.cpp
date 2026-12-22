@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 08/10/2016.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -34,19 +37,12 @@
 
 CDmridDir::CDmridDir()
 {
-    m_bStopThread = false;
     m_pThread = NULL;
 }
 
 CDmridDir::~CDmridDir()
 {
-    // kill threads
-    m_bStopThread = true;
-    if ( m_pThread != NULL )
-    {
-        m_pThread->join();
-        delete m_pThread;
-    }
+    Close();
 }
 
 
@@ -58,8 +54,6 @@ bool CDmridDir::Init(void)
 	// load content
 	Reload();
 	
-    // reset stop flag
-    m_bStopThread = false;
     
     // start  thread;
     m_pThread = new std::thread(CDmridDir::Thread, this);
@@ -69,7 +63,7 @@ bool CDmridDir::Init(void)
 
 void CDmridDir::Close(void)
 {
-    m_bStopThread = true;
+    RequestStop();
     if ( m_pThread != NULL )
     {
         m_pThread->join();
@@ -83,13 +77,11 @@ void CDmridDir::Close(void)
 
 void CDmridDir::Thread(CDmridDir *This)
 {
-    while ( !This->m_bStopThread )
+    while ( !This->m_Stop.Wait(std::chrono::milliseconds(DMRIDDB_REFRESH_RATE * 60000)) )
     {
-        // Wait 30 seconds
-        CTimePoint::TaskSleepFor(DMRIDDB_REFRESH_RATE * 60000);
 
         // have lists files changed ?
-        if ( This->NeedReload() )
+        if ( This->NeedReload() && !This->m_Stop.Stopping() )
         {
            	This->Reload();
         }
@@ -106,11 +98,8 @@ bool CDmridDir::Reload(void)
     
     if ( LoadContent(&buffer) )
     {
-        Lock();
-        {
-            ok = RefreshContent(buffer);
-        }
-        Unlock();
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        ok = RefreshContent(buffer);
     }
     return ok;
 }

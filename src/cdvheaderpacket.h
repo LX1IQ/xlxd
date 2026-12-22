@@ -27,6 +27,8 @@
 
 #include "ccallsign.h"
 #include "cpacket.h"
+#include <cstdint>
+#include <netinet/in.h>
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // implementation details
@@ -59,6 +61,19 @@ struct __attribute__ ((__packed__))dstar_header
 class CDvHeaderPacket : public CPacket
 {
 public:
+    // Local values captured by Open. Never serialized or used for routing here.
+    // Module and generation identify the reservation without borrowing its slot.
+    struct Origin
+    {
+        std::uint64_t generation = 0;
+        sockaddr_in endpoint = {};
+        uint16 streamId = 0;
+        char module = ' ';
+        bool local = false;
+        bool hasOwner = false;
+    };
+    const Origin &GetOrigin() const { return m_Origin; }
+
     // constructor
     CDvHeaderPacket();
     CDvHeaderPacket(const struct dstar_header *, uint16, uint8);
@@ -121,6 +136,10 @@ public:
 #ifdef IMPLEMENT_CDVHEADERPACKET_CONST_CHAR_OPERATOR
     operator const char *() const;
 #endif
+
+private:
+    friend class CPacketStream;
+    Origin m_Origin;
 
 protected:
     // data

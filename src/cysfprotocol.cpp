@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 20/05/2018.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -423,8 +425,8 @@ bool CYsfProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     }
 
     // find the stream (match on both StreamId and IP to avoid false matches)
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         CCallsign via(Header->GetRpt1Callsign());
@@ -503,14 +505,15 @@ bool CYsfProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
             rpt2Callsign = Header->GetRpt2Callsign();
 
             // and try to open the stream
-            if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+            stream = g_Reflector.OpenStream(Header, client);
+            if ( stream )
             {
                 // keep the handle — Header ownership transferred to stream
                 m_Streams.push_back(stream);
                 newstream = true;
                 Header = NULL;
             }
-            else if ( g_Reflector.TryLateEntry(Header, client) )
+            else if ( Header != NULL && g_Reflector.TryLateEntry(Header, client) )
             {
                 Header = NULL;  // ownership transferred
             }
@@ -535,7 +538,7 @@ bool CYsfProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     {
         // stream already open
         // skip packet, but tickle the stream
-        stream->Tickle();
+        stream->Tickle(stream);
         // and delete packet
         delete Header;
     }
@@ -567,6 +570,8 @@ void CYsfProtocol::RefreshClientCache(int iModId)
     }
 
     // Scan clients WITHOUT holding cache lock
+    // The active talker stays listed: the send loops exclude the sender of
+    // each packet, and the talker must hear a reply right after it stops.
     char moduleId = 'A' + iModId;
     std::vector<CIp> freshIps;
     std::vector<CIp> freshPeerIps;
@@ -578,11 +583,11 @@ void CYsfProtocol::RefreshClientCache(int iModId)
     {
         if ( client->GetReflectorModule() == moduleId )
         {
-            if ( client->IsPeer() && !client->IsAMaster() )
+            if ( client->IsPeer() )
             {
                 freshPeerIps.push_back(client->GetIp());
             }
-            else if ( !client->IsAMaster() && !client->IsPeer() )
+            else
             {
                 freshIps.push_back(client->GetIp());
             }
@@ -610,9 +615,12 @@ void CYsfProtocol::SendToModuleClients(int iModId, const CBuffer &buffer, uint16
     bool hasOwner = false;
     uint16 cachedStreamId = 0;
     CIp ownerIpCopy;
+    CIp senderIpCopy;
+    bool collision = false;     // same-SID collision: exclude the stamped sender too
     {
         std::lock_guard<std::mutex> slotLock(m_StreamsCache[iModId].m_Mutex);
-        hasOwner = m_StreamsCache[iModId].m_bHasOwner;
+        hasOwner = m_StreamsCache[iModId].m_Owner != CYsfStreamCacheItem::None;
+        collision = m_StreamsCache[iModId].GetCollisionSender(&senderIpCopy);
         cachedStreamId = m_StreamsCache[iModId].m_uiOutboundStreamId;
         ownerIpCopy = m_StreamsCache[iModId].m_OwnerIp;
     }
@@ -625,7 +633,8 @@ void CYsfProtocol::SendToModuleClients(int iModId, const CBuffer &buffer, uint16
     for ( const CIp &ip : m_ClientCache[iModId].m_ClientIps )
     {
         // skip the stream owner to prevent audio echo back to transmitter
-        if ( hasOwner && cachedStreamId == streamId && ownerIpCopy == ip )
+        if ( cachedStreamId == streamId &&
+             ((hasOwner && ownerIpCopy == ip) || (collision && senderIpCopy == ip)) )
         {
             continue;
         }
@@ -675,6 +684,8 @@ void CYsfProtocol::HandleQueue(void)
         // snapshot owner fields under slot lock for send loops
         CIp ownerIpCopy;
         bool hasOwner = false;
+        CIp senderIpCopy;
+        bool collision = false;     // same-SID collision: exclude the stamped sender too
         uint16 outboundStreamId = 0;
 
         // check if it's header
@@ -691,7 +702,12 @@ void CYsfProtocol::HandleQueue(void)
                 m_StreamsCache[iModId].m_dvFrames[j] = CDvFramePacket();
 
             // capture owner IP from stream (once at header time)
-            m_StreamsCache[iModId].m_bHasOwner = false;
+            // (cached header, just stored above, carries the sender's stamp)
+            auto &cache = m_StreamsCache[iModId];
+            const auto &origin = cache.m_dvHeader.GetOrigin();
+            const bool stamped = origin.hasOwner && origin.generation &&
+                origin.module == packet->GetModuleId() && origin.streamId == packet->GetStreamId();
+            cache.m_Owner = CYsfStreamCacheItem::None;
             CPacketStream *ownerStream = g_Reflector.GetStream(packet->GetModuleId());
             if ( ownerStream != NULL )
             {
@@ -701,15 +717,27 @@ void CYsfProtocol::HandleQueue(void)
                     const CIp *ownerIp = ownerStream->GetOwnerIp();
                     if ( ownerIp != NULL )
                     {
-                        m_StreamsCache[iModId].m_OwnerIp = *ownerIp;
-                        m_StreamsCache[iModId].m_bHasOwner = true;
+                        cache.m_OwnerIp = *ownerIp;
+                        cache.m_Owner = CYsfStreamCacheItem::Live;
+                        // A successor reused this SID before our header was
+                        // consumed. Exclude both it and the stamped sender.
+                        if ( stamped && ownerStream->ReservationLocked().generation != origin.generation &&
+                             !(*ownerIp == CIp(&origin.endpoint)) )
+                            cache.m_Owner = CYsfStreamCacheItem::Collision;
                     }
                 }
                 ownerStream->Unlock();
             }
+            if ( stamped && cache.m_Owner == CYsfStreamCacheItem::None )
+            {
+                // The opening has retired. Still never send it to its sender.
+                *cache.m_OwnerIp.GetSockAddr() = origin.endpoint;
+                cache.m_Owner = CYsfStreamCacheItem::SenderOnly;
+            }
 
             // snapshot for send loops
-            hasOwner = m_StreamsCache[iModId].m_bHasOwner;
+            hasOwner = m_StreamsCache[iModId].m_Owner != CYsfStreamCacheItem::None;
+            collision = m_StreamsCache[iModId].GetCollisionSender(&senderIpCopy);
             ownerIpCopy = m_StreamsCache[iModId].m_OwnerIp;
             outboundStreamId = m_StreamsCache[iModId].m_uiOutboundStreamId;
 
@@ -722,7 +750,8 @@ void CYsfProtocol::HandleQueue(void)
             // snapshot owner and cache fields under slot lock
             {
                 std::lock_guard<std::mutex> slotLock(m_StreamsCache[iModId].m_Mutex);
-                hasOwner = m_StreamsCache[iModId].m_bHasOwner;
+                hasOwner = m_StreamsCache[iModId].m_Owner != CYsfStreamCacheItem::None;
+                collision = m_StreamsCache[iModId].GetCollisionSender(&senderIpCopy);
                 ownerIpCopy = m_StreamsCache[iModId].m_OwnerIp;
                 outboundStreamId = m_StreamsCache[iModId].m_uiOutboundStreamId;
             }
@@ -750,7 +779,7 @@ void CYsfProtocol::HandleQueue(void)
                         std::lock_guard<std::mutex> cacheLock(m_ClientCache[iModId].m_Mutex);
                         for ( const CIp &peerIp : m_ClientCache[iModId].m_PeerClientIps )
                         {
-                            if ( hasOwner && ownerIpCopy == peerIp )
+                            if ( (hasOwner && ownerIpCopy == peerIp) || (collision && senderIpCopy == peerIp) )
                                 continue;
                             m_Socket.SendVoice(flushBuf, peerIp);
                         }
@@ -768,7 +797,8 @@ void CYsfProtocol::HandleQueue(void)
             // snapshot owner under slot lock
             {
                 std::lock_guard<std::mutex> slotLock(m_StreamsCache[iModId].m_Mutex);
-                hasOwner = m_StreamsCache[iModId].m_bHasOwner;
+                hasOwner = m_StreamsCache[iModId].m_Owner != CYsfStreamCacheItem::None;
+                collision = m_StreamsCache[iModId].GetCollisionSender(&senderIpCopy);
                 ownerIpCopy = m_StreamsCache[iModId].m_OwnerIp;
                 outboundStreamId = m_StreamsCache[iModId].m_uiOutboundStreamId;
             }
@@ -801,7 +831,7 @@ void CYsfProtocol::HandleQueue(void)
                 {
                     // Skip if this stream originated from this peer (prevent loop)
                     // Full IP:port match — remote hosts may run multiple modes on different ports
-                    if ( hasOwner && ownerIpCopy == peerIp )
+                    if ( (hasOwner && ownerIpCopy == peerIp) || (collision && senderIpCopy == peerIp) )
                     {
                         continue;
                     }

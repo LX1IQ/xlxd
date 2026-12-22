@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -100,6 +99,7 @@ public:
     
     // initialization
     virtual bool Init(void);
+    void StartThreads(void);
     virtual void Close(void);
     
     // queue
@@ -130,7 +130,8 @@ protected:
     };
     std::vector<InterruptedEcho> m_InterruptedEchoes;
     void IgnoreEchoTail(uint16, const CIp &);
-    bool TryNativeLateEntry(CDvHeaderPacket *, CClient *);
+    // Clears the caller pointer on transfer only, as TryLateEntry.
+    bool TryNativeLateEntry(CDvHeaderPacket *&, CClient *);
     virtual int NativeEchoProtocol() const { return PROTOCOL_NONE; }
     int EchoSourceProtocol() const;
     bool DropNativeHeader(const CDvHeaderPacket &, const CIp &);
@@ -153,11 +154,14 @@ protected:
     virtual bool OnDvHeaderPacketIn(CDvHeaderPacket *, const CIp &) { return false; }
     virtual void OnDvFramePacketIn(CDvFramePacket *, const CIp * = NULL);
     virtual void OnDvLastFramePacketIn(CDvLastFramePacket *, const CIp * = NULL);
-    void HandleStreamLastFrame(CPacketStream *, CDvLastFramePacket *);
 
     // stream handle helpers
-    CPacketStream *GetStream(uint16, const CIp * = NULL);
+    CStreamReservation GetStream(uint16, const CIp * = NULL, std::unique_ptr<CPacket> * = nullptr);
     void CheckStreamsTimeout(void);
+
+    // Sets RPT2 to a module this endpoint is linked to, before any permission
+    // check. False: several links and none can be chosen without guessing.
+    static bool SelectLinkedModule(CDvHeaderPacket *, const CIp &, int);
 
     // shared per-transmission stream-id nonce generator
     //
@@ -196,7 +200,7 @@ protected:
     CUdpSocket      m_Socket;
     
     // streams
-    std::vector<CPacketStream *> m_Streams;
+    std::vector<CStreamReservation> m_Streams;
     
     // queue
     CPacketQueue    m_Queue;

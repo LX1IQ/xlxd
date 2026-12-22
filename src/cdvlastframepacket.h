@@ -27,6 +27,7 @@
 
 
 #include "cdvframepacket.h"
+#include "cstreamreservation.h"
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // defines
@@ -55,9 +56,17 @@ public:
     // virtual duplication
     CPacket *Duplicate(void) const;
     
+    // Preserve the original lookup across deferred NXDN/P25 dispatch.
+    // Local metadata only. The existing dispatch still performs its lookup.
+    void SetDeferredReservation(CStreamReservation r) { m_DeferredReservation = r; }
+    CStreamReservation GetDeferredReservation() const { return m_DeferredReservation; }
+
     // identity
     bool IsLastPacket(void) const           { return true; }
     bool HaveTranscodableAmbe(void) const   { return true; }
+
+private:
+    CStreamReservation m_DeferredReservation;
 };
 
 

@@ -4,6 +4,9 @@
 //
 //  Created for NXDN Reflector peering support
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -24,6 +27,7 @@
 #ifndef cnxdniddir_h
 #define cnxdniddir_h
 
+#include "cstopwait.h"
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -54,6 +58,7 @@ public:
     // init & close
     virtual bool Init(void);
     virtual void Close(void);
+    void RequestStop() { m_Stop.RequestStop(); }
 
     // locks
     void Lock(void)                                 { m_Mutex.lock(); }
@@ -85,7 +90,7 @@ protected:
     std::mutex          m_Mutex;
 
     // thread
-    bool                m_bStopThread;
+    CStopWait          m_Stop;
     std::thread         *m_pThread;
 
 };

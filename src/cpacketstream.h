@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -30,6 +29,7 @@
 
 #include <atomic>
 #include <queue>
+#include "cstreamreservation.h"
 #include "cpacketqueue.h"
 #include "ctimepoint.h"
 #include "cdvheaderpacket.h"
@@ -83,31 +83,71 @@ public:
     //   - transcodeRequested=false disables the "ambed unavailable" warning
     //     for paths that deliberately skip transcoding (e.g. late-entry
     //     promotion, which cannot afford the blocking AMBEd handshake)
+    // Borrows both arguments. On success the slot owns a header copy.
     bool Open(const CDvHeaderPacket &, CClient *);
-    void AttachCodecStream(CCodecStream *codecStream, bool transcodeRequested = true);
+    // Under the slot lock. A distinct rejected obligation stays with the
+    // caller for release after unlock. An installed alias owns nothing.
+    void AttachCodecStream(CStreamReservation, CCodecStream *&, bool transcodeRequested = true,
+                           bool stopping = false);
+    void PublishCodec(CStreamReservation, CCodecStream *, std::unique_ptr<CPacket>);
+    // Called after producer joins. Keep the sealed pointer as evidence.
+    void Seal();
+    void DisposeResidual();
+    void BlockReuse() { m_bClosing.fetch_or(Blocked); }
     bool IsCodecPending(void) const                 { return m_bCodecPending; }
-    void Close(void);
+    bool Close(void);
+
+    // Caller holds the slot lock. Capture once, before dropping that lock.
+    CStreamReservation ReservationLocked()
+    {
+        return IsOpen() ? CStreamReservation(this, m_Generation)
+                        : CStreamReservation();
+    }
 
     // push & pop
-    void Push(CPacket *);
-    void Tickle(void)                               { m_LastPacketTime.Now(); }
+    // Consumes the packet on every path, including existing overflow handling.
+    void Push(std::unique_ptr<CPacket>);
+    // Callers holding the slot lock may only admit work to this opening.
+    bool AcceptsLocked(CStreamReservation r) const
+    {
+        return r.slot == this && r.generation != 0 && r.generation == m_Generation &&
+               m_bOpen && !(m_bClosing & Closing);
+    }
+    bool ExhaustedLocked() const { return m_Generation == UINT64_MAX; }
+    bool MatchInput(CStreamReservation, uint16, const CIp *, std::unique_ptr<CPacket> * = nullptr,
+                    bool endpoint = false);
+    void Tickle(CStreamReservation);
+    bool ClaimClose(CStreamReservation, bool, std::unique_ptr<CPacket>);
     bool IsEmpty(void);
+    // Only the close claimant may seal. Feedback callers hold the slot lock.
+    enum class Drain { Pending, Delivered, Unpublished, Interrupted };
+    Drain TrySealDrain(CStreamReservation);
+    bool PublicationOpenLocked() const { return !m_DrainSealed; }
     size_t GetPipelineDepth(void);
 
     // close serialization — CReflector::CloseStream uses this to guarantee
     // only one thread runs the close path on a given stream, which in turn
     // lets IsEmpty() / the drain loop safely read m_CodecStream without
     // racing against Close() freeing it.
-    bool TryBeginClose(void)                        { bool expected = false; return m_bClosing.compare_exchange_strong(expected, true); }
-    void EndClose(void)                             { m_bClosing.store(false); }
-    
+    // A failed stale return can bar future reuse without touching the
+    // successor's current opening. EndClose clears only the winner bit.
+    bool TryBeginClose(void) { return !(m_bClosing.fetch_or(Closing) & Closing); }
+    void EndClose(void) { m_bClosing.fetch_and(~Closing); }
+
+    // Only the successful closer can delegate timeout retirement. Keep
+    // Closing set until the sole router has finished its last fan-out.
+    void AwaitRouterLocked() { m_bClosing.fetch_or(Retiring); }
+    bool AwaitingRouterLocked() const { return (m_bClosing & Retiring) != 0; }
+    void FinishRetirementLocked() { m_bClosing.fetch_and(~(Closing | Retiring)); }
+
     // Hold the dedicated module continuously from admission through TX completion.
     // Caller holds the stream lock. Bound ingress even if the router is delayed.
+    // The per-recording bounds live in the token, not in every module slot.
     void BeginEcho(int seconds, const std::shared_ptr<CEchoLink> &link)
     {
         m_EchoLink = link;
-        m_EchoLimit = seconds * 50;
-        m_EchoDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        link->limit = seconds * 50;
+        link->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     }
     void ReleaseEcho() { m_EchoLink.reset(); }
     bool IsEchoReserved() const { return bool(m_EchoLink); }
@@ -116,10 +156,10 @@ public:
     bool EchoExpired() const
     {
         return m_EchoLink && (!m_EchoLink->valid ||
-            std::chrono::steady_clock::now() >= m_EchoDeadline);
+            std::chrono::steady_clock::now() >= m_EchoLink->deadline);
     }
-    bool EchoClosed() const { return !m_bOpen && !m_bClosing; }
-
+    // Settled: closed, and neither the closer nor the router retains the opening.
+    bool EchoClosed() const { return !m_bOpen && !(m_bClosing & Closing); }
     // get
     CClient         *GetOwnerClient(void)           { return m_OwnerClient; }
     void            SetOwnerClient(CClient *c)     { m_OwnerClient = c; }
@@ -139,26 +179,58 @@ public:
 
 protected:
     // data
-    std::shared_ptr<CEchoLink> m_EchoLink;
-    uint32 m_EchoLimit = 0;
-    std::chrono::steady_clock::time_point m_EchoDeadline;
+    // Never reset on close. Allocate the last nonzero value only once.
+    std::uint64_t       m_Generation = 0;
+    // Revocable borrow under Clients only, including during gatekeeper reporting.
+    friend class CReflector;
+    CClient             *m_DisconnectCandidate = nullptr;
     std::atomic<bool>   m_bOpen;
-    std::atomic<bool>   m_bClosing;     // set true for the duration of CReflector::CloseStream
+    friend class CTranscoder;
+    enum : unsigned char { Closing = 1, Blocked = 2, Retiring = 4 };
+    std::atomic<unsigned char> m_bClosing;
     std::atomic<bool>   m_bCodecPending; // true between Open() and AttachCodecStream()
     // m_bHasPendingHeader: set in Open() alongside m_DvHeader, cleared by
     // AttachCodecStream() after the deferred header push (or on early-close
-    // cleanup). Also cleared in Close() for hygiene. Typed as std::atomic<bool>
-    // to match the sibling lifecycle flags — normal-path reads/writes occur
-    // under the stream lock, but the Close() clear runs without the stream
-    // lock held (see creflector.cpp:487 "unlock before closing to avoid
-    // double lock in associated codecstream close/thread-join"). Atomic
-    // typing makes that unprotected write explicitly race-free and makes
-    // the safety self-enforcing against future refactors that might add
-    // an AttachCodecStream call-site bypassing the m_bClosing guard.
+    // cleanup). Close clears it under the same lock before codec release.
     std::atomic<bool>   m_bHasPendingHeader;
     std::atomic<uint16> m_uiStreamId;
     uint32              m_uiPacketCntr;
     uint8               m_uiInputCodec;
+    // Slot mutex. The sole router retains custody across the entire fan-out.
+    bool                m_RouterBusy = false;
+    bool                m_DrainSealed = false;
+    bool                m_UnpublishedClose = false;
+    bool PipelineEmpty();
+    Drain SealDrainLocked(CStreamReservation, bool upstreamEmpty, bool stopping, bool atLimit);
+
+    // One record for this generation, including the interval after Close().
+    // Only the registry writes input, jitter and codecTerminal, after join.
+    // These disjoint fields are read only after release or global reconciliation.
+    friend class CCodecStream;
+    enum class Cause : uint8 { None, Budget, Transfer, Shutdown, Unpublished, Release };
+    enum : uint8 { Duplicate = 1, Insert = 2, Header = 4, Reported = 8, ReleaseFailed = 16 };
+    enum : uint16 { Pre = 1, Input = 2, Jitter = 4, Returned = 8, Fifo = 16, Partial = 32, Overflow = 64 };
+    struct Interruption {
+        std::uint64_t input, jitter, rejected;
+        uint8 pre, firstMissing;
+        Cause cause;
+        uint8 flags;
+        uint16 terminal, codecTerminal;
+        void Note(Cause why) { if ( cause == Cause::None ) cause = why; }
+        bool FailedTransfer() const { return flags & (Duplicate | Insert); }
+    } m_Loss {};
+    static_assert(sizeof(Interruption) == 32, "M4-S accounting budget");
+    static_assert(PRE_CODEC_BUFFER_MAX <= UINT8_MAX && NB_OF_PROTOCOLS <= UINT8_MAX,
+                  "interruption counters too small");
+    // Stack snapshot only. No queue, packet or client reference escapes.
+    struct Summary {
+        Interruption loss {};
+        std::uint64_t generation = 0, fifo = 0;
+        void Print(char module, const char *state, int targets) const;
+    };
+    void DiscardPreCodec();
+    void SnapshotLocked(Summary &, bool dispose);
+
     CClient             *m_OwnerClient;
     CIp                 m_CachedOwnerIp;
     std::atomic<bool>   m_bHasCachedOwnerIp;
@@ -171,6 +243,10 @@ protected:
     // same one acquired by Push() callers and by AttachCodecStream()).
     std::queue<CPacket *> m_PreCodecBuffer;
     uint32              m_uiPreCodecDropped;
+
+    // Private Echo reservation, held under the slot lock from admission
+    // until playback completes. Empty on every ordinary module.
+    std::shared_ptr<CEchoLink> m_EchoLink;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////

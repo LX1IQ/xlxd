@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 10/12/2016.
 //  Copyright © 2016 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -69,7 +72,7 @@ void CPeers::AddPeer(CPeer *peer)
         if ( found )
         {
             // delete new one
-            delete peer;
+            if ( peer != m_Peers[i] ) delete peer;
             //std::cout << "Adding existing peer " << peer->GetCallsign() << " at " << peer->GetIp() << std::endl;
         }
     }
@@ -112,15 +115,47 @@ void CPeers::AddPeer(CPeer *peer)
         // and append all peer's client to reflector client list
         // it is double lock safe to lock Clients list after Peers list
         CClients *clients = g_Reflector.GetClients();
-        for ( int i = 0; i < peer->GetNbClients(); i++ )
+        // AddClient consumes duplicates too. Only accepted addresses
+        // may remain in the peer's borrowed module list.
+        try
         {
-            clients->AddClient(peer->GetClient(i));
+            for ( int i = 0; i < peer->GetNbClients(); )
+            {
+                if ( clients->AddClient(peer->GetClient(i)) )
+                    ++i;
+                else
+                    peer->ForgetClientAt(i);
+            }
+        }
+        catch (...)
+        {
+            g_Reflector.ReleaseClients();
+            throw;
         }
         g_Reflector.ReleaseClients();
         
         // notify
         g_Reflector.OnPeersChanged();
     }
+}
+
+// After all producers have joined. Compare opaque addresses first. Do
+// not partially detach a graph that cannot be reconciled. The client
+// registry remains the sole owner of accepted clients, including peers.
+bool CPeers::ReleaseClientAliases(const CClients &clients)
+{
+    for ( auto *peer : m_Peers )
+    {
+        if ( !peer ) return false;
+        for ( int i = 0; i < peer->GetNbClients(); ++i )
+        {
+            CClient *client = peer->GetClient(i);
+            if ( !client || !clients.IsClient(client) ) return false;
+        }
+    }
+    for ( auto *peer : m_Peers )
+        peer->ClearClients();
+    return true;
 }
 
 void CPeers::RemovePeer(CPeer *peer)

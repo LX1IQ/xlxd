@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 28/11/2025.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -71,7 +73,7 @@ class CM17StreamCacheItem
 public:
     CM17StreamCacheItem() : m_uiOutboundStreamId(0), m_uiInternalStreamId(0), m_uiNextStreamId(1),
                             m_uiFrameSequence(0), m_bHasPendingCodec2(false),
-                            m_bHasOwner(false), m_bStreamActive(false), m_uiPacketsIn(0), m_uiPacketsTranscoded(0)
+                            m_Owner(None), m_bStreamActive(false), m_uiPacketsIn(0), m_uiPacketsTranscoded(0)
     {
         ::memset(m_uiPendingCodec2, 0, sizeof(m_uiPendingCodec2));
         // seed with a random starting value so different modules don't start at the same ID
@@ -94,6 +96,8 @@ public:
         m_uiPacketsTranscoded = 0;
     }
 
+    // Header of the transmission being sent. Written by the TX thread only:
+    // callsigns, sender endpoint and generation must stay together.
     CDvHeaderPacket m_dvHeader;
     uint16          m_uiOutboundStreamId;   // M17 wire stream ID (generated, for encoding only)
     uint16          m_uiInternalStreamId;   // reflector internal stream ID (for owner exclusion / EOT checks)
@@ -104,7 +108,7 @@ public:
     uint8           m_uiPendingCodec2[8];   // buffered Codec2 frame
     bool            m_bHasPendingCodec2;    // true if we have a buffered frame
     CIp             m_OwnerIp;
-    bool            m_bHasOwner;
+    enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;
     bool            m_bStreamActive;        // true after first voice frame sent, false after EOT
 
     // Timer tracking last upstream DV-frame / last-frame received for this
@@ -174,7 +178,7 @@ protected:
 
     // client cache helpers
     void RefreshClientCache(int iModId);
-    void SendToModuleClients(int iModId, const CBuffer &buffer, uint16 streamId, bool hasOwner, const CIp &ownerIp);
+    void SendToModuleClients(int iModId, const CBuffer &buffer, uint16 streamId, bool hasOwner, const CIp &ownerIp, const CIp *sender = NULL);
 
     // M17 EOT synthesis — sends EOT when a stream ends without a proper last frame
     void CheckForMissedEOT(void);

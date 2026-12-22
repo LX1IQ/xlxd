@@ -46,10 +46,18 @@ CIp::CIp(const char *sz)
     if ( m_Addr.sin_addr.s_addr == INADDR_NONE )
     {
         // otherwise try to resolve via dns
-        hostent *record = gethostbyname(sz);
-        if( record != NULL )
+        // gethostbyname shares its result between threads
+        struct addrinfo hints;
+        struct addrinfo *result = NULL;
+        ::memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        if ( (::getaddrinfo(sz, NULL, &hints, &result) == 0) && (result != NULL) )
         {
-            m_Addr.sin_addr.s_addr = ((in_addr * )record->h_addr)->s_addr;
+            struct sockaddr_in addr;
+            ::memcpy(&addr, result->ai_addr, sizeof(addr));
+            m_Addr.sin_addr = addr.sin_addr;
+            ::freeaddrinfo(result);
         }
     }
 }

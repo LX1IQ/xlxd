@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -96,6 +95,12 @@ void CDextraProtocol::RxTask(void)
         {
             if ( IsEchoOfOutboundStream(Header->GetStreamId(), Ip) )
             {
+                delete Header;
+            }
+            else if ( !SelectLinkedModule(Header, Ip, PROTOCOL_DEXTRA) )
+            {
+                std::cout << "DExtra: " << Header->GetMyCallsign() << " at " << Ip
+                          << " refused - several links and no clear module" << std::endl;
                 delete Header;
             }
             else
@@ -564,8 +569,10 @@ void CDextraProtocol::RefreshClientCache(int iModId)
     CClient *client = NULL;
     while ( (client = clients->FindNextClient(PROTOCOL_DEXTRA, &index)) != NULL )
     {
-        // cache non-master, non-peer clients linked to this module
-        if ( !client->IsAMaster() && !client->IsPeer() && (client->GetReflectorModule() == moduleId) )
+        // cache non-peer clients linked to this module
+        // The active talker stays listed: the send loops exclude the sender of
+        // each packet, and the talker must hear a reply right after it stops.
+        if ( !client->IsPeer() && (client->GetReflectorModule() == moduleId) )
         {
             freshIps.push_back(client->GetIp());
         }
@@ -579,7 +586,7 @@ void CDextraProtocol::RefreshClientCache(int iModId)
     m_ClientCache[iModId].m_bInitialized = true;
 }
 
-void CDextraProtocol::SendToModuleClients(int iModId, const CBuffer &buffer, int repeatCount, bool hasOwner, const CIp &ownerIp)
+void CDextraProtocol::SendToModuleClients(int iModId, const CBuffer &buffer, int repeatCount, bool hasOwner, const CIp &ownerIp, const CIp *sender)
 {
     // bounds check
     if ( iModId < 0 || iModId >= NB_OF_MODULES )
@@ -595,7 +602,7 @@ void CDextraProtocol::SendToModuleClients(int iModId, const CBuffer &buffer, int
     for ( const CIp &ip : m_ClientCache[iModId].m_ClientIps )
     {
         // skip the stream owner to prevent audio echo back to transmitter
-        if ( hasOwner && ownerIp == ip )
+        if ( (hasOwner && ownerIp == ip) || (sender && *sender == ip) )
         {
             continue;
         }
@@ -614,7 +621,7 @@ bool CDextraProtocol::IsEchoOfOutboundStream(uint16 streamId, const CIp &ip)
     for ( int i = 0; i < NB_OF_MODULES; i++ )
     {
         std::lock_guard<std::mutex> lock(m_StreamsCache[i].m_Mutex);
-        if ( m_StreamsCache[i].m_bHasOwner &&
+        if ( m_StreamsCache[i].m_Owner >= CDextraStreamCacheItem::Live &&
              m_StreamsCache[i].m_uiOutboundStreamId != 0 &&
              m_StreamsCache[i].m_uiOutboundStreamId == streamId &&
              !(m_StreamsCache[i].m_OwnerIp == ip) )
@@ -673,6 +680,8 @@ void CDextraProtocol::HandleQueue(void)
         CBuffer buffer;
         bool hasOwner;
         CIp ownerIp;
+        CIp senderIp;
+        const CIp *sender = NULL;   // set only on a same-SID collision
         int repeatCount = 1;
         {
             std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
@@ -682,7 +691,12 @@ void CDextraProtocol::HandleQueue(void)
             {
                 m_StreamsCache[iModId].m_dvHeader = CDvHeaderPacket((const CDvHeaderPacket &)*packet);
                 m_StreamsCache[iModId].m_uiOutboundStreamId = packet->GetStreamId();
-                m_StreamsCache[iModId].m_bHasOwner = false;
+                auto &cache = m_StreamsCache[iModId];
+                const auto &origin = cache.m_dvHeader.GetOrigin();
+                const bool stamped = origin.hasOwner && origin.generation &&
+                    origin.module == packet->GetModuleId() && origin.streamId == packet->GetStreamId();
+                cache.m_Owner = CDextraStreamCacheItem::None;
+                // Keep the historical same-SID lookup for RX and unstamped inputs.
                 CPacketStream *ownerStream = g_Reflector.GetStream(packet->GetModuleId());
                 if ( ownerStream != NULL )
                 {
@@ -692,18 +706,34 @@ void CDextraProtocol::HandleQueue(void)
                         const CIp *oip = ownerStream->GetOwnerIp();
                         if ( oip != NULL )
                         {
-                            m_StreamsCache[iModId].m_OwnerIp = *oip;
-                            m_StreamsCache[iModId].m_bHasOwner = true;
+                            cache.m_OwnerIp = *oip;
+                            cache.m_Owner = CDextraStreamCacheItem::Live;
+                            // A successor reused this SID before our header was
+                            // consumed. Exclude both it and the stamped sender.
+                            if ( stamped && ownerStream->ReservationLocked().generation != origin.generation &&
+                                 !(*oip == CIp(&origin.endpoint)) )
+                                cache.m_Owner = CDextraStreamCacheItem::Collision;
                         }
                     }
                     ownerStream->Unlock();
+                }
+                if ( stamped && cache.m_Owner == CDextraStreamCacheItem::None )
+                {
+                    // The opening has retired. Still never send it to its sender.
+                    *cache.m_OwnerIp.GetSockAddr() = origin.endpoint;
+                    cache.m_Owner = CDextraStreamCacheItem::SenderOnly;
                 }
                 repeatCount = 5;
             }
 
             // snapshot owner exclusion fields
-            hasOwner = m_StreamsCache[iModId].m_bHasOwner;
+            hasOwner = m_StreamsCache[iModId].m_Owner != CDextraStreamCacheItem::None;
             ownerIp = m_StreamsCache[iModId].m_OwnerIp;
+            if ( m_StreamsCache[iModId].m_Owner == CDextraStreamCacheItem::Collision )
+            {
+                *senderIp.GetSockAddr() = m_StreamsCache[iModId].m_dvHeader.GetOrigin().endpoint;
+                sender = &senderIp;
+            }
 
             // encode
             EncodeDvPacket(*packet, &buffer);
@@ -711,7 +741,7 @@ void CDextraProtocol::HandleQueue(void)
 
         if ( buffer.size() > 0 )
         {
-            SendToModuleClients(iModId, buffer, repeatCount, hasOwner, ownerIp);
+            SendToModuleClients(iModId, buffer, repeatCount, hasOwner, ownerIp, sender);
 
             // Also send to connected DExtra peers
             CPeers *peers = g_Reflector.GetPeers();
@@ -730,7 +760,7 @@ void CDextraProtocol::HandleQueue(void)
                 // Skip if this stream originated from this peer (prevent mirror)
                 CIp peerIp = dextraPeer->GetIp();
                 peerIp.SetPort(htons(dextraPeer->GetPort()));
-                if ( hasOwner && ownerIp == peerIp )
+                if ( (hasOwner && ownerIp == peerIp) || (sender && *sender == peerIp) )
                     continue;
 
                 // Send the packet to the peer
@@ -836,8 +866,8 @@ bool CDextraProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     }
 
     // find the stream (match on both StreamId and IP to avoid false matches)
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         CCallsign via(Header->GetRpt1Callsign());
@@ -846,50 +876,27 @@ bool CDextraProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
 
         // find this client
         CClients *clients = g_Reflector.GetClients();
-        CClient *client = clients->FindClient(Ip, PROTOCOL_DEXTRA);
-
-        // If not found by exact IP match, check if this is from a DExtra peer
-        // (peer clients may have been created with a different port)
-        if ( client == NULL )
-        {
-            // Look for a peer client with matching IP:port
-            // Peers always send from their well-known server port
-            int index = -1;
-            CClient *c = NULL;
-            while ( (c = clients->FindNextClient(PROTOCOL_DEXTRA, &index)) != NULL )
-            {
-                if ( c->IsPeer() && (c->GetIp() == Ip) )
-                {
-                    client = c;
-                    break;
-                }
-            }
-        }
+        // RxTask selected the module. The link may have expired since then.
+        CClient *client = clients->FindClient(Ip, PROTOCOL_DEXTRA, Header->GetRpt2Module());
 
         if ( client != NULL )
         {
             // get client callsign
             via = client->GetCallsign();
-            // For peer clients or protocol revision 2, update RPT2 module
-            // to our local module. This ensures the stream opens on the
-            // correct local module regardless of what the remote sent.
-            if ( client->IsPeer() || client->GetProtocolRevision() == 2 )
-            {
-                Header->SetRpt2Module(client->GetReflectorModule());
-            }
             // save header callsigns before OpenStream — OpenStream transfers
             // Header into the router queue, where the router thread may delete it
             myCallsign = Header->GetMyCallsign();
             rpt2Callsign = Header->GetRpt2Callsign();
             // and try to open the stream
-            if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+            stream = g_Reflector.OpenStream(Header, client);
+            if ( stream )
             {
                 // keep the handle — Header ownership transferred to stream
                 m_Streams.push_back(stream);
                 newstream = true;
                 Header = NULL;
             }
-            else if ( TryNativeLateEntry(Header, client) )
+            else if ( Header != NULL && TryNativeLateEntry(Header, client) )
             {
                 Header = NULL;  // ownership transferred
             }
@@ -912,7 +919,7 @@ bool CDextraProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     {
         // stream already open
         // skip packet, but tickle the stream
-        stream->Tickle();
+        stream->Tickle(stream);
         // and delete packet
         delete Header;
     }

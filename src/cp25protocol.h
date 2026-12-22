@@ -4,6 +4,8 @@
 //
 //  Created for P25 Reflector peering support
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -38,12 +40,18 @@
 #include "cpeercallsignlist.h"
 
 ////////////////////////////////////////////////////////////////////////////////////////
+// defines
+
+#define P25_PENDING_FRAMES_MAX      36      // waiting frames per module, all stations together
+#define P25_PENDING_START_FRAMES    4       // LDU1 Voice1..Voice4, before the source ID arrives
+
+////////////////////////////////////////////////////////////////////////////////////////
 // class
 
 class CP25StreamCacheItem
 {
 public:
-    CP25StreamCacheItem()      { m_uiSrcId = 0; m_uiDstTg = 0; m_uiFrameCount = 0; m_bPendingHeader = false; m_bHasOwner = false; }
+    CP25StreamCacheItem()      { m_uiSrcId = 0; m_uiDstTg = 0; m_uiFrameCount = 0; m_Owner = None; }
     ~CP25StreamCacheItem()     { ClearPendingFrames(); }
 
     std::mutex      m_Mutex;        // protects fields from RX/TX thread races
@@ -53,7 +61,47 @@ public:
         for (size_t i = 0; i < m_PendingFrames.size(); i++)
             delete m_PendingFrames[i];
         m_PendingFrames.clear();
-        m_bPendingHeader = false;
+    }
+
+    // Several stations can wait for their source ID on one module. Each
+    // buffered frame carries the stream-id of its own station, so a station
+    // is waiting exactly while a frame with its stream-id is buffered.
+    // Caller holds m_Mutex.
+    bool HasPendingFrames(uint16 sid) const
+    {
+        for (size_t i = 0; i < m_PendingFrames.size(); i++)
+        {
+            if ( m_PendingFrames[i]->GetStreamId() == sid )
+                return true;
+        }
+        return false;
+    }
+
+    // Move this station's frames out, in order. Others keep waiting.
+    void TakePendingFrames(uint16 sid, std::vector<CDvFramePacket *> *frames)
+    {
+        size_t count = 0;
+        for (size_t i = 0; i < m_PendingFrames.size(); i++)
+        {
+            if ( m_PendingFrames[i]->GetStreamId() == sid )
+                count++;
+        }
+        if ( count == m_PendingFrames.size() )
+        {
+            // usual case, a single station: no allocation
+            frames->swap(m_PendingFrames);
+            return;
+        }
+        frames->reserve(count);
+        size_t kept = 0;
+        for (size_t i = 0; i < m_PendingFrames.size(); i++)
+        {
+            if ( m_PendingFrames[i]->GetStreamId() == sid )
+                frames->push_back(m_PendingFrames[i]);
+            else
+                m_PendingFrames[kept++] = m_PendingFrames[i];
+        }
+        m_PendingFrames.resize(kept);
     }
 
     CDvHeaderPacket m_dvHeader;
@@ -62,12 +110,9 @@ public:
     unsigned int m_uiFrameCount;      // Counter for outgoing frame position (0-17)
 
     // Deferred header: buffer voice frames until source ID arrives
-    bool m_bPendingHeader;
-    uint32_t m_uiPendingStreamId;
-    CIp m_PendingIp;
     std::vector<CDvFramePacket *> m_PendingFrames;
     CIp     m_OwnerIp;
-    bool    m_bHasOwner;
+    enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;
 };
 
 class CP25Protocol : public CProtocol

@@ -4,6 +4,8 @@
 //
 //  Created by Jean-Luc Deltombe (LX3JL) on 13/04/2017.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 //
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
@@ -27,7 +29,6 @@
 #include <stdio.h>
 #include <vector>
 #include <chrono>
-#include <future>
 #include <algorithm>
 #include "ccodecstream.h"
 #include "cdvframepacket.h"
@@ -42,40 +43,8 @@
 // set the flag, so in practice this completes in microseconds.
 #define CODEC_STREAM_START_TIMEOUT_MS   500
 
-// Maximum wait for the codec thread to exit on the startup-failure path.
-// If it doesn't join in this window, we leak the object rather than hang.
+// Diagnostic threshold only. A late worker remains joined synchronously.
 #define CODEC_STREAM_JOIN_TIMEOUT_MS    1000
-
-// Join a codec thread and report whether it exited within a target
-// timeout. Returns true if the join completed inside `timeoutMs`, false
-// if it took longer.
-//
-// IMPORTANT: this function ALWAYS waits for the thread to finish — it is
-// not a "try-join-with-give-up" primitive. The `std::future` returned by
-// `std::async(launch::async, ...)` has a blocking destructor (C++ spec)
-// that waits for the shared state to be ready, which means when this
-// function returns, the thread has definitively exited regardless of
-// the return value. The caller can therefore safely delete the
-// std::thread object whether we return true or false.
-//
-// We deliberately do NOT use a detach-based "true timeout" pattern here
-// because the codec thread holds `this` — if we detached and let the
-// caller destroy the CCodecStream, the still-running thread would
-// perform use-after-free. Blocking-until-thread-exits is memory-safe;
-// the timeout is a pure indicator for logging.
-//
-// In practice the codec thread's loop is bounded by its 5ms socket
-// receive, so this returns quickly once `m_bStopThread` is set. A
-// long wait here indicates a system-level problem.
-static bool BoundedJoin(std::thread *t, int timeoutMs)
-{
-    if ( t == NULL ) return true;
-    if ( !t->joinable() ) return true;
-
-    auto future = std::async(std::launch::async, [t]() { t->join(); });
-    return future.wait_for(std::chrono::milliseconds(timeoutMs)) ==
-           std::future_status::ready;
-}
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // define
@@ -85,7 +54,7 @@ static bool BoundedJoin(std::thread *t, int timeoutMs)
 ////////////////////////////////////////////////////////////////////////////////////////
 // constructor
 
-CCodecStream::CCodecStream(CPacketStream *PacketStream, uint16 uiId, uint8 uiCodecIn, uint8 uiCodecOut1, uint8 uiCodecOut2, uint8 uiCodecOut3)
+CCodecStream::CCodecStream(CStreamReservation PacketStream, uint16 uiId, uint8 uiCodecIn, uint8 uiCodecOut1, uint8 uiCodecOut2, uint8 uiCodecOut3)
 {
     m_bStopThread = false;
     m_pThread = NULL;
@@ -146,32 +115,23 @@ CCodecStream::CCodecStream(CPacketStream *PacketStream, uint16 uiId, uint8 uiCod
 
 CCodecStream::~CCodecStream()
 {
-    // Stop the thread first so it doesn't use the socket or queues.
-    // BoundedJoin always waits for the thread to exit; the return value
-    // tells us only whether it exited within the expected window.
-    m_bStopThread = true;
-    if ( !BoundedJoin(m_pThread, CODEC_STREAM_JOIN_TIMEOUT_MS) )
-    {
-        std::cout << "Warning: codec thread took longer than "
-                  << CODEC_STREAM_JOIN_TIMEOUT_MS
-                  << "ms to exit at destructor" << std::endl;
-    }
-    delete m_pThread;
-    m_pThread = NULL;
-
-    // close socket only after thread is gone
+    StopWorker();
     m_Socket.Close();
 
     // empty main queue — these are packets pushed by CPacketStream that
     // never made it through Phase 3 of Task() (i.e. never sent to ambed
     // and never inserted into the jitter buffer). Owned by us, must
     // delete.
-    int mainQueueLost = 0;
+    // A negotiation that never installed this codec cannot enqueue data.
+    // Dereference the pinned opening only for actual queue contents. The
+    // registry has joined this worker and still excludes slot reuse. The
+    // router never touches these three accounting fields before retirement.
     while ( !empty() )
     {
+        ++m_PacketStream->m_Loss.input;
+        if ( front()->IsLastPacket() ) m_PacketStream->m_Loss.codecTerminal |= CPacketStream::Input;
         delete front();
         pop();
-        mainQueueLost++;
     }
 
     // empty jitter buffer — these are packets in flight to listeners.
@@ -184,29 +144,13 @@ CCodecStream::~CCodecStream()
     // the deletes because the map doesn't own the packets.
     m_pLastVoiceInJitter = NULL;
     m_PendingTranscode.clear();
-    int jitterQueueLost = 0;
     while ( !m_JitterBuffer.empty() )
     {
-        delete m_JitterBuffer.front();
+        auto *packet = m_JitterBuffer.front();
         m_JitterBuffer.pop();
-        jitterQueueLost++;
-    }
-
-    // Log if any packets were lost at stream close. With the post-fix
-    // architecture (jitter buffer drains on its 20 ms timer regardless
-    // of ambed state) the close drain in CReflector::CloseStream waits
-    // for both queues to empty before invoking us, so a non-zero count
-    // here means either the drain hit MAX_DRAIN_WAIT_MS (2000 ms cap —
-    // pathologically large jitter occupancy) or the destructor was
-    // reached on a forced shutdown path. Either way it represents
-    // real audio loss to listeners.
-    int totalLost = mainQueueLost + jitterQueueLost;
-    if ( totalLost > 0 )
-    {
-        std::cout << "ambed WARNING: " << totalLost << " packet" << (totalLost > 1 ? "s" : "")
-                  << " lost at stream close ("
-                  << mainQueueLost << " unsent, "
-                  << jitterQueueLost << " in jitter buffer)" << std::endl;
+        ++m_PacketStream->m_Loss.jitter;
+        if ( packet->IsLastPacket() ) m_PacketStream->m_Loss.codecTerminal |= CPacketStream::Jitter;
+        delete packet;
     }
 }
 
@@ -254,19 +198,7 @@ bool CCodecStream::Init(uint16 uiPort, const CIp &Ip, const CIp &LocalIp)
         {
             std::cout << "Error: codec thread failed to start on port UDP" << uiPort
                       << " within " << CODEC_STREAM_START_TIMEOUT_MS << "ms" << std::endl;
-            m_bStopThread = true;
-            // Bound the join's expected duration. BoundedJoin always waits
-            // for the thread to exit; the return value just tells us if it
-            // was prompt. We can safely delete either way.
-            if ( !BoundedJoin(m_pThread, CODEC_STREAM_JOIN_TIMEOUT_MS) )
-            {
-                std::cout << "Warning: codec thread on port UDP" << uiPort
-                          << " took longer than " << CODEC_STREAM_JOIN_TIMEOUT_MS
-                          << "ms to exit during startup-failure cleanup" << std::endl;
-            }
-            delete m_pThread;
-            m_pThread = NULL;
-            m_Socket.Close();
+            // The registry settles this failure once, before remote release.
             ok = false;
         }
     }
@@ -280,26 +212,31 @@ bool CCodecStream::Init(uint16 uiPort, const CIp &Ip, const CIp &LocalIp)
     return ok;
 }
 
-void CCodecStream::Close(void)
+void CCodecStream::StopWorker()
 {
-    // close socket
-    m_bConnected = false;
-    m_Socket.Close();
-
-    // kill threads; BoundedJoin always waits for the thread to exit
     m_bStopThread = true;
-    if ( !BoundedJoin(m_pThread, CODEC_STREAM_JOIN_TIMEOUT_MS) )
+    if ( m_pThread )
     {
-        std::cout << "Warning: codec thread took longer than "
-                  << CODEC_STREAM_JOIN_TIMEOUT_MS
-                  << "ms to exit at Close()" << std::endl;
+        // Only the registry owner joins, never the worker itself. The final
+        // Task may still send, read the opening header or publish a batch.
+        const auto start = std::chrono::steady_clock::now();
+        m_pThread->join();
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if ( elapsed > std::chrono::milliseconds(CODEC_STREAM_JOIN_TIMEOUT_MS) )
+            std::cout << "Warning: codec thread join took "
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+                      << "ms" << std::endl;
+        delete m_pThread;
+        m_pThread = NULL;
     }
-    delete m_pThread;
-    m_pThread = NULL;
+    m_bConnected = false;
 }
 
-////////////////////////////////////////////////////////////////////////////////////////
-// get
+void CCodecStream::Close(void)
+{
+    StopWorker();
+    m_Socket.Close();
+}
 
 bool CCodecStream::IsEmpty(void) const
 {
@@ -316,7 +253,7 @@ bool CCodecStream::IsEmpty(void) const
     CCodecStream *pThis = const_cast<CCodecStream *>(this);
 
     pThis->Lock();
-    bool result = empty() && m_JitterBuffer.empty();
+    bool result = empty() && !m_Uncommitted && m_JitterBuffer.empty();
     pThis->Unlock();
 
     // Also check for packets in-flight between jitter buffer and stream push
@@ -342,7 +279,7 @@ size_t CCodecStream::GetDepth(void) const
     CCodecStream *pThis = const_cast<CCodecStream *>(this);
 
     pThis->Lock();
-    size_t depth = size() + m_JitterBuffer.size();
+    size_t depth = size() + m_Uncommitted + m_JitterBuffer.size();
     pThis->Unlock();
 
     // m_iInFlightPackets covers the jitter-pop → stream-push gap (popped
@@ -387,7 +324,7 @@ void CCodecStream::InitSlowData(void)
     // we can't arm the header-sync buffer (no source for the 41-byte header)
     // so only the text buffer is populated and GetSlowData() will emit
     // filler on any header-mode cycles.
-    if ( m_PacketStream == NULL )
+    if ( !m_PacketStream )
     {
         char blank[DSTAR_SLOW_DATA_TEXT_LEN + 1];
         ::memset(blank, ' ', DSTAR_SLOW_DATA_TEXT_LEN);
@@ -631,7 +568,7 @@ void CCodecStream::Task(void)
 
             uint8 responsePid = Buffer.data()[TRANSCODER_PACKET_PID_OFFSET];
 
-            Lock();
+            std::unique_lock<std::mutex> responseLock(m_Mutex);
 
             // Push RTT into the adaptive jitter buffer's sliding-window
             // sample ring. ping is in seconds (per CTimePoint); convert
@@ -711,7 +648,7 @@ void CCodecStream::Task(void)
                 // the close-time health log.
                 m_uiResponseLookupMisses++;
             }
-            Unlock();
+            responseLock.unlock();
         }
     }
 
@@ -725,8 +662,8 @@ void CCodecStream::Task(void)
     // Two-step lock pattern (collect under Lock, push without Lock) is
     // unchanged from the previous design — avoids a potential
     // CCodecStream::Lock() → CPacketStream::Lock() inversion.
-    std::vector<CPacket *> toRelease;
-    Lock();
+    std::vector<std::unique_ptr<CPacket>> toRelease;
+    std::unique_lock<std::mutex> outputLock(m_Mutex);
     if ( m_bJitterBufferStarted && !m_JitterBuffer.empty() )
     {
         // Overrun protection: if the jitter buffer is bloating beyond
@@ -888,7 +825,7 @@ void CCodecStream::Task(void)
                 }
             }
 
-            toRelease.push_back(p);
+            toRelease.emplace_back(p);
             m_JitterBuffer.pop();
             m_uiReturnedPackets++;
             m_NextReleaseTime += std::chrono::milliseconds(JITTER_BUFFER_FRAME_MS);
@@ -908,14 +845,12 @@ void CCodecStream::Task(void)
             m_bFirstReleaseDone = true;
         }
     }
-    Unlock();
+    outputLock.unlock();
 
     // Push to packet stream without holding CCodecStream lock
-    for ( CPacket *p : toRelease )
+    for ( auto &p : toRelease )
     {
-        m_PacketStream->Lock();
-        m_PacketStream->push(p);
-        m_PacketStream->Unlock();
+        m_PacketStream->PublishCodec(m_PacketStream, this, std::move(p));
         m_iInFlightPackets--;
     }
 
@@ -934,17 +869,20 @@ void CCodecStream::Task(void)
     // The PID we send to ambed is captured BEFORE EncodeAmbePacket runs
     // (which increments m_uiPid as a side effect). That captured value
     // is the lookup key used by Phase 1 when ambed's response arrives.
-    std::vector<CPacket *> toSend;
-    Lock();
+    std::vector<std::unique_ptr<CPacket>> toSend;
+    std::unique_lock<std::mutex> inputLock(m_Mutex);
     while ( !empty() )
     {
-        toSend.push_back(front());
+        toSend.emplace_back(front());
         pop();
     }
-    Unlock();
+    // Task completes this entire batch before sampling stop again.
+    m_Uncommitted = toSend.size();
+    inputLock.unlock();
 
-    for ( CPacket *Packet : toSend )
+    for ( auto &item : toSend )
     {
+        CPacket *Packet = item.get();
         CDvFramePacket *fp = (CDvFramePacket *)Packet;
         m_StatsTimer.Now();
         m_uiTotalPackets++;
@@ -1015,7 +953,23 @@ void CCodecStream::Task(void)
         // m_PendingTranscode lookup when ambed's response arrives.
         uint8 sendPid = m_uiPid;
 
-        Lock();
+        std::unique_lock<std::mutex> commitLock(m_Mutex);
+        // Detect empty-buffer-resume BEFORE the push for the
+        // adaptive-jitter re-arm below. "Empty" means both the jitter
+        // buffer is empty AND no map entries are pending (defence-in-
+        // depth: a stranded map entry from some bug would otherwise
+        // suppress the re-arm and re-create the silence-gap pathology).
+        bool wasEmpty = m_JitterBuffer.empty() && m_PendingTranscode.empty();
+
+        // Push into jitter buffer + lookup index. Both happen under
+        // the same lock so a concurrent Phase 1 response handler can't
+        // see the map entry without the corresponding jitter-buffer
+        // entry (would otherwise race a "lookup-found, packet not in
+        // jitter" inconsistency).
+        m_JitterBuffer.push(Packet);
+        item.release();
+        --m_Uncommitted;  // jitter owns Packet, worker borrows through Send
+        m_PendingTranscode[sendPid] = fp;
 
         // ---- Pre-EoT marker tracking (universal, all egress paths) ----
         //
@@ -1052,13 +1006,6 @@ void CCodecStream::Task(void)
             // consumption.
             m_pLastVoiceInJitter = fp;
         }
-
-        // Detect empty-buffer-resume BEFORE the push for the
-        // adaptive-jitter re-arm below. "Empty" means both the jitter
-        // buffer is empty AND no map entries are pending (defence-in-
-        // depth: a stranded map entry from some bug would otherwise
-        // suppress the re-arm and re-create the silence-gap pathology).
-        bool wasEmpty = m_JitterBuffer.empty() && m_PendingTranscode.empty();
 
         // Source inter-arrival sample for the adaptive jitter buffer.
         // Skip the first push of the stream (no previous time to delta
@@ -1098,14 +1045,6 @@ void CCodecStream::Task(void)
         }
         m_LastPushTime = pushNow;
         m_bHasLastPushTime = true;
-
-        // Push into jitter buffer + lookup index. Both happen under
-        // the same lock so a concurrent Phase 1 response handler can't
-        // see the map entry without the corresponding jitter-buffer
-        // entry (would otherwise race a "lookup-found, packet not in
-        // jitter" inconsistency).
-        m_JitterBuffer.push(Packet);
-        m_PendingTranscode[sendPid] = fp;
 
         // Diagnostic: track peak jitter-buffer occupancy seen during
         // the stream. Sampled here (immediately after every push,
@@ -1149,7 +1088,7 @@ void CCodecStream::Task(void)
             m_FramesSinceRecompute = 0;
         }
 
-        Unlock();
+        commitLock.unlock();
 
         // Send to ambed. EncodeAmbePacket reads m_uiPid (matching the
         // sendPid we captured above) and increments it after appending.

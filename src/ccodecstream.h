@@ -4,6 +4,8 @@
 //
 //  Created by Jean-Luc Deltombe (LX3JL) on 13/04/2017.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 //
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
@@ -26,6 +28,7 @@
 #define ccodecstream_h
 
 #include <atomic>
+#include "cstreamreservation.h"
 #include <array>
 #include <queue>
 #include <chrono>
@@ -226,13 +229,15 @@ class CCodecStream : public CPacketQueue
 {
 public:
     // constructor
-    CCodecStream(CPacketStream *, uint16, uint8, uint8, uint8, uint8);
+    CCodecStream(CStreamReservation, uint16, uint8, uint8, uint8, uint8);
 
     // destructor
     virtual ~CCodecStream();
     
     // initialization
     bool Init(uint16, const CIp &, const CIp &);    // port, AMBEd's address, our address
+    CStreamReservation Opening() const { return m_PacketStream; }
+    void StopWorker();
     void Close(void);
     
     // get
@@ -300,7 +305,7 @@ protected:
     std::atomic<bool> m_bConnected;
     
     // associated packet stream
-    CPacketStream   *m_PacketStream;
+    CStreamReservation m_PacketStream;
 
     // thread
     std::atomic<bool> m_bStopThread;
@@ -458,6 +463,7 @@ protected:
     // pushed to the packet stream. Prevents IsEmpty() from returning true
     // during the Phase 2 gap between jitter-pop and stream-push.
     std::atomic<int> m_iInFlightPackets;
+    size_t m_Uncommitted = 0;  // worker input outside the FIFO, under codec lock
 
     // D-Star slow-data synthesiser. Only used on AMBE+ egress (i.e. when
     // transcoding from a non-D-Star source to D-Star). For every AMBE+

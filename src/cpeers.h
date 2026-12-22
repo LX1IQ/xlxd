@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 10/12/2016.
 //  Copyright © 2016 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -35,6 +38,8 @@
 ////////////////////////////////////////////////////////////////////////////////////////
 // class
 
+class CClients;
+
 class CPeers
 {
 public:
@@ -52,6 +57,7 @@ public:
     int     GetSize(void) const         { return (int)m_Peers.size(); }
     void    AddPeer(CPeer *);
     void    RemovePeer(CPeer *);
+    bool    ReleaseClientAliases(const CClients &);
     CPeer   *GetPeer(int);
     
     // find peers

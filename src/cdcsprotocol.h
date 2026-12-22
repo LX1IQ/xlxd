@@ -7,7 +7,6 @@
 //
 //  Copyright (c) 2026 Luc Engelmann (LX1IQ)
 //  Maintenance and further development of XLX.
-//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -70,7 +69,7 @@ public:
     {
         m_iSeqCounter = 0;
         m_uiOutboundStreamId = 0;
-        m_bHasOwner = false;
+        m_Owner = None;
         m_bHasDcsTail = false;
         ::memset(m_uiDcsTail, 0, sizeof(m_uiDcsTail));
         m_uiDcsTail[3] = 0x01;     // DCS format marker
@@ -82,8 +81,10 @@ public:
     CDvHeaderPacket m_dvHeader;
     uint32          m_iSeqCounter;
     uint16          m_uiOutboundStreamId;
-    CIp             m_OwnerIp;      // stream owner's IP — send-time exclusion skips packets to owner
-    bool            m_bHasOwner;
+    // Classify the existing endpoint once per header. Only Live and
+    // Collision have an RX echo exemption. No independent client borrow.
+    CIp             m_OwnerIp;
+    enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;
     bool            m_bHasDcsTail;  // true only when tail captured from a DCS source
     uint8           m_uiDcsTail[42]; // DCS tail (bytes 58-99: seq counter + marker + text field)
 };
@@ -95,7 +96,7 @@ public:
     CDcsClientCacheItem()     { m_bInitialized = false; }
     ~CDcsClientCacheItem()    {}
 
-    std::vector<CIp>    m_ClientIps;        // IPs of non-master clients on this module
+    std::vector<CIp>    m_ClientIps;        // IPs of non-peer clients on this module
     CTimePoint          m_LastRefresh;      // When cache was last refreshed
     std::mutex          m_Mutex;            // Protects cache access from race conditions
     bool                m_bInitialized;     // Track if cache has ever been populated
@@ -126,7 +127,8 @@ protected:
 
     // client cache helpers
     void RefreshClientCache(int iModId);
-    void SendToModuleClients(int iModId, const CBuffer &buffer, bool hasOwner, const CIp &ownerIp);
+    template<bool Collision>
+    void SendToModule(int, const CBuffer &, bool, const CIp &, const CIp *);
 
     // pending ack helpers
     void HandlePendingAcks(void);

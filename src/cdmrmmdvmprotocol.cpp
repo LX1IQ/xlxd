@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 104/03/2017.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -369,8 +371,8 @@ bool CDmrmmdvmProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &I
     // save callsigns before any ownership transfer
     CCallsign myCallsign = Header->GetMyCallsign();
     CCallsign rpt2Callsign = Header->GetRpt2Callsign();
-    CPacketStream *stream = GetStream(Header->GetStreamId(), &Ip);
-    if ( stream == NULL )
+    CStreamReservation stream = GetStream(Header->GetStreamId(), &Ip);
+    if ( !stream )
     {
         // no stream open yet, open a new one
         // firstfind this client
@@ -423,14 +425,15 @@ bool CDmrmmdvmProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &I
             if ( g_Reflector.IsValidModule(Header->GetRpt2Module()) && (CallType == DMR_GROUP_CALL) )
             {
                 // yes, try to open the stream
-                if ( (stream = g_Reflector.OpenStream(Header, client)) != NULL )
+                stream = g_Reflector.OpenStream(Header, client);
+                if ( stream )
                 {
                     m_Streams.push_back(stream);
                     newstream = true;
                     lastheard = true;
                     Header = NULL;
                 }
-                else if ( g_Reflector.TryLateEntry(Header, client) )
+                else if ( Header != NULL && g_Reflector.TryLateEntry(Header, client) )
                 {
                     Header = NULL;
                 }
@@ -461,7 +464,7 @@ bool CDmrmmdvmProtocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &I
     {
         // stream already open
         // skip packet, but tickle the stream
-        stream->Tickle();
+        stream->Tickle(stream);
         // and delete packet
         delete Header;
     }
@@ -489,6 +492,8 @@ void CDmrmmdvmProtocol::RefreshClientCache(int iModId)
     }
 
     // Scan clients WITHOUT holding cache lock
+    // The active talker stays listed: SendToModuleClients excludes the sender
+    // of each packet, and the talker must hear a reply right after it stops.
     char moduleId = 'A' + iModId;
     std::vector<CIp> freshIps;
 
@@ -497,7 +502,7 @@ void CDmrmmdvmProtocol::RefreshClientCache(int iModId)
     CClient *client = NULL;
     while ( (client = clients->FindNextClient(PROTOCOL_DMRMMDVM, &index)) != NULL )
     {
-        if ( !client->IsAMaster() && (client->GetReflectorModule() == moduleId) )
+        if ( client->GetReflectorModule() == moduleId )
         {
             freshIps.push_back(client->GetIp());
         }
@@ -520,13 +525,15 @@ void CDmrmmdvmProtocol::SendToModuleClients(int iModId, const CBuffer &buffer, u
     RefreshClientCache(iModId);
 
     // Send to cached clients (cache mutex is TX-thread-only, safe to hold during sends)
+    const auto &cache = m_StreamsCache[iModId];
+    const bool hasOwner = cache.m_Owner != CDmrmmdvmStreamCacheItem::None && cache.m_uiOutboundStreamId == streamId;
+    const bool collision = hasOwner && cache.m_Owner == CDmrmmdvmStreamCacheItem::Collision;
+    const CIp senderIp(&cache.m_dvHeader.GetOrigin().endpoint);     // used on a same-SID collision only
     std::lock_guard<std::mutex> lock(m_ClientCache[iModId].m_Mutex);
     for ( const CIp &ip : m_ClientCache[iModId].m_ClientIps )
     {
         // skip the stream owner to prevent audio echo back to transmitter
-        if ( m_StreamsCache[iModId].m_bHasOwner &&
-             m_StreamsCache[iModId].m_uiOutboundStreamId == streamId &&
-             m_StreamsCache[iModId].m_OwnerIp == ip )
+        if ( (hasOwner && cache.m_OwnerIp == ip) || (collision && senderIp == ip) )
         {
             continue;
         }
@@ -579,7 +586,12 @@ void CDmrmmdvmProtocol::HandleQueue(void)
             EncodeEmbeddedLC(m_StreamsCache[iModId].m_embeddedLC, m_StreamsCache[iModId].m_dvHeader.GetMyCallsign().GetDmrid());
             m_StreamsCache[iModId].m_uiOutboundStreamId = packet->GetStreamId();
             // capture stream owner IP for send-time exclusion
-            m_StreamsCache[iModId].m_bHasOwner = false;
+            // (cached header, just stored above, carries the sender's stamp)
+            auto &cache = m_StreamsCache[iModId];
+            const auto &origin = cache.m_dvHeader.GetOrigin();
+            const bool stamped = origin.hasOwner && origin.generation &&
+                origin.module == packet->GetModuleId() && origin.streamId == packet->GetStreamId();
+            cache.m_Owner = CDmrmmdvmStreamCacheItem::None;
             CPacketStream *stream = g_Reflector.GetStream(packet->GetModuleId());
             if ( stream != NULL )
             {
@@ -589,11 +601,22 @@ void CDmrmmdvmProtocol::HandleQueue(void)
                     const CIp *ownerIp = stream->GetOwnerIp();
                     if ( ownerIp != NULL )
                     {
-                        m_StreamsCache[iModId].m_OwnerIp = *ownerIp;
-                        m_StreamsCache[iModId].m_bHasOwner = true;
+                        cache.m_OwnerIp = *ownerIp;
+                        cache.m_Owner = CDmrmmdvmStreamCacheItem::Live;
+                        // A successor reused this SID before our header was
+                        // consumed. Exclude both it and the stamped sender.
+                        if ( stamped && stream->ReservationLocked().generation != origin.generation &&
+                             !(*ownerIp == CIp(&origin.endpoint)) )
+                            cache.m_Owner = CDmrmmdvmStreamCacheItem::Collision;
                     }
                 }
                 stream->Unlock();
+            }
+            if ( stamped && cache.m_Owner == CDmrmmdvmStreamCacheItem::None )
+            {
+                // The opening has retired. Still never send it to its sender.
+                *cache.m_OwnerIp.GetSockAddr() = origin.endpoint;
+                cache.m_Owner = CDmrmmdvmStreamCacheItem::SenderOnly;
             }
 
             // encode it
