@@ -41,6 +41,68 @@
 #define CLEANUP_CHECK_INTERVAL  5.0     // seconds between cleanup sweeps
 
 ////////////////////////////////////////////////////////////////////////////////////////
+// diagnostic helper
+
+// Log only: describe why IsValidDvPacket() rejected a packet that carries the
+// DCS DV tag. Returns an empty string for any other packet. Decides nothing,
+// and never returns content of the packet.
+static std::string DescribeInvalidDvPacket(const CBuffer &Buffer)
+{
+    static const uint8 tag[] = { '0','0','0','1' };
+    static const struct { const char *name; int offset; } fields[] =
+        { { "MY", 31 }, { "RPT1", 15 }, { "RPT2", 7 } };
+
+    if ( Buffer.Compare(tag, sizeof(tag)) != 0 )
+    {
+        return "";
+    }
+    if ( Buffer.size() < 100 )
+    {
+        return "too short, at least 100 bytes expected";
+    }
+
+    // the same fields as in CDvHeaderPacket::IsValid()
+    std::string empty, invalid;
+    for ( const auto &field : fields )
+    {
+        const uint8 *data = Buffer.data() + field.offset;
+        bool blank = true;
+        for ( int i = 0; i < CALLSIGN_LEN; i++ )
+        {
+            blank &= (data[i] == ' ') || (data[i] == 0);
+        }
+        CCallsign callsign;
+        callsign.SetCallsign(data, CALLSIGN_LEN, false);
+        if ( blank )
+        {
+            empty += (empty.empty() ? "" : ", ") + std::string(field.name);
+        }
+        else if ( !callsign.IsValid() )
+        {
+            invalid += (invalid.empty() ? "" : ", ") + std::string(field.name);
+        }
+    }
+    CCallsign suffix;
+    suffix.SetCallsign("AAA", false);
+    suffix.SetSuffix(Buffer.data() + 39, CALLSUFFIX_LEN);
+    if ( !suffix.IsValid() )
+    {
+        invalid += (invalid.empty() ? "" : ", ") + std::string("MY suffix");
+    }
+
+    std::string text;
+    if ( !empty.empty() )
+    {
+        text = "empty callsign fields: " + empty;
+    }
+    if ( !invalid.empty() )
+    {
+        text += (text.empty() ? "" : "; ") + ("invalid callsign fields: " + invalid);
+    }
+    return text.empty() ? "reason not determined" : text;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////
 // operation
 
 bool CDcsProtocol::Init(void)
@@ -439,7 +501,11 @@ void CDcsProtocol::RxTask(void)
                 }
                 else
                 {
-                    std::cout << "DCS unknown packet (" << Buffer.size() << " bytes) from " << Ip << " [";
+                    const std::string dvFault = DescribeInvalidDvPacket(Buffer);
+                    std::cout << (dvFault.empty() ? "DCS unknown packet (" : "DCS invalid DV packet (")
+                              << Buffer.size() << " bytes) from " << Ip;
+                    if ( !dvFault.empty() ) std::cout << " - " << dvFault;
+                    std::cout << " [";
                     int dumpLen = MIN((int)Buffer.size(), 16);
                     for ( int i = 0; i < dumpLen; i++ )
                     {
@@ -1039,7 +1105,7 @@ bool CDcsProtocol::IsIgnorePacket(const CBuffer &Buffer)
 
 void CDcsProtocol::EncodeKeepAlivePacket(CBuffer *Buffer)
 {
-    Buffer->Set(GetReflectorCallsign());
+    Buffer->Set(GetReflectorCallsign().GetText().c_str());
 }
 
 void CDcsProtocol::EncodePeerKeepAlivePacket(CBuffer *Buffer, CDcsPeer *Peer)
@@ -1063,10 +1129,10 @@ void CDcsProtocol::EncodeKeepAlivePacket(CBuffer *Buffer, CClient *Client)
 {
     uint8 tag[] = { 0x0A,0x00,0x20,0x20 };
     
-    Buffer->Set((uint8 *)(const char *)GetReflectorCallsign(), CALLSIGN_LEN-1);
+    Buffer->Set((uint8 *)GetReflectorCallsign().GetText().c_str(), CALLSIGN_LEN-1);
     Buffer->Append((uint8)Client->GetReflectorModule());
     Buffer->Append((uint8)' ');
-    Buffer->Append((uint8 *)(const char *)Client->GetCallsign(), CALLSIGN_LEN-1);
+    Buffer->Append((uint8 *)Client->GetCallsign().GetText().c_str(), CALLSIGN_LEN-1);
     Buffer->Append((uint8)Client->GetModule());
     Buffer->Append((uint8)Client->GetModule());
     Buffer->Append(tag, sizeof(tag));
@@ -1100,11 +1166,11 @@ void CDcsProtocol::EncodeConnectNackPacket(const CCallsign &Callsign, char Refle
 
 void CDcsProtocol::EncodeDisconnectPacket(CBuffer *Buffer, CClient *Client)
 {
-    Buffer->Set((uint8 *)(const char *)Client->GetCallsign(), CALLSIGN_LEN-1);
+    Buffer->Set((uint8 *)Client->GetCallsign().GetText().c_str(), CALLSIGN_LEN-1);
     Buffer->Append((uint8)' ');
     Buffer->Append((uint8)Client->GetModule());
     Buffer->Append((uint8)0x00);
-    Buffer->Append((uint8 *)(const char *)GetReflectorCallsign(), CALLSIGN_LEN-1);
+    Buffer->Append((uint8 *)GetReflectorCallsign().GetText().c_str(), CALLSIGN_LEN-1);
     Buffer->Append((uint8)' ');
     Buffer->Append((uint8)0x00);
 }
@@ -1411,7 +1477,8 @@ void CDcsProtocol::HandleDcsPeerConnectionStates(void)
 bool CDcsProtocol::IsDcsPeerCallsign(const CCallsign &callsign) const
 {
     // DCS peer callsigns start with "DCS" followed by a digit
-    const char *cs = (const char *)callsign;
+    const CCallsignText text = callsign.GetText();
+    const char *cs = text.c_str();
     return (::strncmp(cs, "DCS", 3) == 0) && (cs[3] >= '0') && (cs[3] <= '9');
 }
 

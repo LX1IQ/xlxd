@@ -69,7 +69,7 @@ An M17 or P25 input uses 2 hardware channels, one for each AMBE encoder.
 3. Build and install:
 
    ```bash
-   git clone https://github.com/LX3JL/xlxd.git
+   git clone https://github.com/LX1IQ/xlxd.git
    cd xlxd/ambed
    make clean
    make

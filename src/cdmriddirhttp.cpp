@@ -207,7 +207,7 @@ bool CDmridDirHttp::HttpGet(const char *hostname, const char *filename, int port
     char request[DMRID_HTTPGET_SIZEMAX];
     int requestLen = ::snprintf(request, sizeof(request),
         "GET /%s HTTP/1.0\r\nHost: %s\r\nFrom: %s\r\nUser-Agent: xlxd\r\n\r\n",
-        filename, hostname, (const char *)g_Reflector.GetCallsign());
+        filename, hostname, g_Reflector.GetCallsign().GetText().c_str());
     if ( requestLen > 0 && requestLen < (int)sizeof(request) )
     {
         ::write(sock_id, request, requestLen);

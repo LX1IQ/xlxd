@@ -27,6 +27,7 @@
 
 #include "main.h"
 #include <string.h>
+#include <ostream>
 #include <cctype>
 #include <cstddef>
 #include "cdmriddirfile.h"
@@ -259,7 +260,7 @@ void CCallsign::SetNxdnCallsign(const char *sz)
         m_Callsign[i] = sz[i];
     }
     // Store the 9th character in m_Module so it appears when converted to string
-    // (the operator const char* puts m_Module at position 8 if HasModule() is true)
+    // (GetText puts m_Module at position 8 if HasModule() is true)
     if ( len > (int)sizeof(m_Callsign) )
     {
         m_Module = sz[sizeof(m_Callsign)];
@@ -393,12 +394,15 @@ bool CCallsign::HasSameCallsignWithWildcard(const CCallsign &callsign) const
 {
     bool same = true;
     bool done = false;
+    // the other side is compared as display text
+    const CCallsignText text = callsign.GetText();
+    const char *sz = text.c_str();
     
     for ( std::size_t i = 0; (i < sizeof(m_Callsign)) && same && !done; i++ )
     {
-        if ( !(done = ((m_Callsign[i] == '*') || (callsign[i] == '*'))) )
+        if ( !(done = ((m_Callsign[i] == '*') || (sz[i] == '*'))) )
         {
-            same &= (m_Callsign[i] == callsign[i]);
+            same &= (m_Callsign[i] == sz[i]);
         }
     }
     return same;
@@ -431,14 +435,21 @@ bool CCallsign::operator <(const CCallsign &callsign) const
     return (::memcmp(m_Callsign, callsign.m_Callsign, sizeof(m_Callsign)) < 0);
 }
 
-CCallsign::operator const char *() const
+std::ostream &operator <<(std::ostream &out, const CCallsign &callsign)
 {
-    char *sz = m_sz;
-	
-	// empty
-	::memset(sz, 0, sizeof(m_sz));	
+    return out << callsign.GetText().c_str();
+}
+
+////////////////////////////////////////////////////////////////////////////////////////
+// display text
+
+CCallsignText CCallsign::GetText(void) const
+{
+    // starts empty
+    CCallsignText text;
+    char *sz = text.m_sz;
+
     // callsign
-    sz[CALLSIGN_LEN] = 0;
     ::memcpy(sz, m_Callsign, sizeof(m_Callsign));
     // module
     if ( HasModule() )
@@ -449,13 +460,13 @@ CCallsign::operator const char *() const
     if ( HasSuffix() )
     {
         ::strcat(sz, " / ");
-        static_assert(sizeof(m_sz) >= sizeof(m_Callsign) + 1 + 3 + sizeof(m_Suffix) + 1,
+        static_assert(sizeof(text.m_sz) >= sizeof(m_Callsign) + 1 + 3 + sizeof(m_Suffix) + 1,
                       "Display must fit callsign, module, separator, suffix and terminator");
         ::strncat(sz, m_Suffix, CALLSUFFIX_LEN);
     }  
       
     // done
-    return m_sz;
+    return text;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////

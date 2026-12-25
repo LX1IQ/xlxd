@@ -671,7 +671,7 @@ void CTranscoder::EncodeKeepAlivePacket(CBuffer *Buffer)
     uint8 tag[] = { 'A','M','B','E','D','P','I','N','G' };
 
     Buffer->Set(tag, sizeof(tag));
-    Buffer->Append((uint8 *)(const char *)g_Reflector.GetCallsign(), CALLSIGN_LEN);
+    Buffer->Append((uint8 *)g_Reflector.GetCallsign().GetText().c_str(), CALLSIGN_LEN);
 }
 
 void CTranscoder::EncodeOpenstreamPacket(CBuffer *Buffer, uint8 uiCodecIn, uint8 uiCodecOut1, uint8 uiCodecOut2, uint8 uiCodecOut3)
@@ -679,7 +679,7 @@ void CTranscoder::EncodeOpenstreamPacket(CBuffer *Buffer, uint8 uiCodecIn, uint8
     uint8 tag[] = { 'A','M','B','E','D','O','S' };
 
     Buffer->Set(tag, sizeof(tag));
-    Buffer->Append((uint8 *)(const char *)g_Reflector.GetCallsign(), CALLSIGN_LEN);
+    Buffer->Append((uint8 *)g_Reflector.GetCallsign().GetText().c_str(), CALLSIGN_LEN);
     Buffer->Append((uint8)uiCodecIn);
     Buffer->Append((uint8)uiCodecOut1);
     Buffer->Append((uint8)uiCodecOut2);

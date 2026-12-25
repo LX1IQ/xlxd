@@ -360,7 +360,7 @@ bool CNxdnIdDirHttp::HttpGet(
         "\r\n",
         filename,
         hostname,
-        (const char *)g_Reflector.GetCallsign(),
+        g_Reflector.GetCallsign().GetText().c_str(),
         VERSION_MAJOR,
         VERSION_MINOR,
         VERSION_REVISION);

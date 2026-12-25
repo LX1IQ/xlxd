@@ -11,6 +11,8 @@ User=root
 Group=root
 Nice=-20
 ExecStart=/xlxd/xlxd /xlxd/xlxd.ini
+# downloading the ID lists can take longer than the default of 90 s
+TimeoutStartSec=360
 Restart=on-abnormal
 RestartSec=5
 

@@ -29,12 +29,33 @@
 #ifndef ccallsign_h
 #define ccallsign_h
 
+#include <iosfwd>
+
 ////////////////////////////////////////////////////////////////////////////////////////
 // define
 
 #define CALLSIGN_LEN        8
 #define CALLSUFFIX_LEN      4
 
+
+////////////////////////////////////////////////////////////////////////////////////////
+// display text
+
+// Text of one callsign, owned by the caller. The pointer from c_str() is valid
+// as long as this object. All bytes after the text are zero, so fixed-width
+// protocol fields can be copied from it.
+class CCallsignText
+{
+public:
+    const char *c_str(void) const             { return m_sz; }
+
+private:
+    friend class CCallsign;
+    CCallsignText() : m_sz() {}
+
+    // callsign, module, separator, suffix and terminator
+    char    m_sz[CALLSIGN_LEN+1+3+CALLSUFFIX_LEN+1];
+};
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // class
@@ -76,6 +97,9 @@ public:
     // get
     void GetCallsign(uint8 *) const;
     void GetCallsignString(char *) const;
+    // display text, never stored in the callsign: threads may format and copy
+    // the same callsign at the same time
+    CCallsignText GetText(void) const;
     // text and characters made safe to put inside a JSON string
     static void JsonSafe(char *);
     static char JsonSafe(char);
@@ -93,7 +117,7 @@ public:
     CCallsign &operator =(const CCallsign &) = default;
     bool operator ==(const CCallsign &) const;
     bool operator <(const CCallsign &) const;
-    operator const char *() const;
+    friend std::ostream &operator <<(std::ostream &, const CCallsign &);
     
 protected:
     // helper
@@ -106,7 +130,6 @@ protected:
     char    m_Callsign[CALLSIGN_LEN];
     char    m_Suffix[CALLSUFFIX_LEN];
     char    m_Module;
-    mutable char m_sz[CALLSIGN_LEN+CALLSUFFIX_LEN+5] = {};
     uint32  m_uiDmrid;
 };
 

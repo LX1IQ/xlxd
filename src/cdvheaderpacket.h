@@ -69,6 +69,7 @@ public:
         sockaddr_in endpoint = {};
         uint16 streamId = 0;
         char module = ' ';
+        uint8 protocol = PROTOCOL_NONE;     // protocol of the owning client
         bool local = false;
         bool hasOwner = false;
     };

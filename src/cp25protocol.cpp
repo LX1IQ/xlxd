@@ -363,7 +363,7 @@ void CP25Protocol::OnLduPacketIn(const CBuffer &Buffer, const CIp &Ip, bool isFi
             CStreamReservation current = GetStream(uiStreamId, &Ip);
             if ( !current )
             {
-                current = g_Reflector.GetPromotedStream((uint16)uiStreamId, false);
+                current = g_Reflector.GetPromotedStream((uint16)uiStreamId, false, PROTOCOL_P25, &Ip);
             }
 
             // the TX thread may have taken the next header in between

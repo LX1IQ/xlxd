@@ -113,12 +113,13 @@ public:
 
     // late entry support
     bool TryLateEntry(CDvHeaderPacket *&, CClient *);
-    // False leaves ownership with the caller. An enabled native Echo
-    // source (protocol != PROTOCOL_NONE) matches only its own full endpoint.
+    // False leaves ownership with the caller. A waiting or promoted entry
+    // matches only the address and port of the station that opened it.
     bool BufferPendingFrame(uint16 streamId, std::unique_ptr<CPacket> &frame,
-                            int protocol = PROTOCOL_NONE, const CIp *ip = nullptr);
-    CStreamReservation GetPromotedStream(uint16 streamId, bool cancelWaiting = false,
-                                         int protocol = PROTOCOL_NONE, const CIp *ip = nullptr);
+                            int protocol, const CIp *ip);
+    bool HasPendingEntry(uint16 streamId, int protocol, const CIp *ip);
+    CStreamReservation GetPromotedStream(uint16 streamId, bool cancelWaiting,
+                                         int protocol, const CIp *ip);
     
     // users
     CUsers  *GetUsers(void)                         { m_Users.Lock(); return &m_Users; }

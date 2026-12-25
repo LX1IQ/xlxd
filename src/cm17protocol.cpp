@@ -26,6 +26,7 @@
 
 #include "main.h"
 #include "cconfig.h"
+#include <algorithm>
 #include <string.h>
 #include "cm17client.h"
 #include "cm17protocol.h"
@@ -214,8 +215,16 @@ void CM17Protocol::RxTask(void)
             // callsign muted?
             if ( g_GateKeeper.MayTransmit(Header->GetMyCallsign(), Ip, PROTOCOL_M17) )
             {
-                // handle it
-                OnDvHeaderPacketIn(Header, Ip);
+                // This packet also carries the first two codec2 frames.
+                // Pass them on once, when it opened the stream or was
+                // accepted for late entry. Other copies carry no new voice.
+                const uint16 streamId = Header->GetStreamId();
+                if ( OnDvHeaderPacketIn(Header, Ip) &&
+                     !IsRepeatedFirstPair(streamId, Ip, Buffer.data() + 36) )
+                {
+                    OnDvFramePacketIn(new CDvFramePacket(Buffer.data() + 36, streamId, 0xFF), &Ip);
+                    OnDvFramePacketIn(new CDvFramePacket(Buffer.data() + 36 + 8, streamId, 0xFF), &Ip);
+                }
             }
             else
             {
@@ -278,6 +287,8 @@ void CM17Protocol::RxTask(void)
                 // add client if needed
                 CClients *clients = g_Reflector.GetClients();
                 CClient *client = clients->FindClient(Callsign, Ip, PROTOCOL_M17);
+                char leftModule = ' ';
+                uint32_t sendEpoch = 0;
 
                 // client already connected?
                 if ( client == NULL )
@@ -290,11 +301,18 @@ void CM17Protocol::RxTask(void)
 
                     // append
                     clients->AddClient(newclient);
+                    OnMembershipChanged();
                 }
                 else
                 {
                     // update module and listen-only status
-                    client->SetReflectorModule(Module);
+                    if ( client->GetReflectorModule() != Module )
+                    {
+                        leftModule = client->GetReflectorModule();
+                        client->SetReflectorModule(Module);
+                        OnMembershipChanged();
+                        sendEpoch = ModuleSendEpoch(leftModule);    // Clients still held
+                    }
                     CM17Client *m17client = dynamic_cast<CM17Client *>(client);
                     if ( m17client != NULL )
                     {
@@ -304,6 +322,10 @@ void CM17Protocol::RxTask(void)
                 }
 
                 g_Reflector.ReleaseClients();
+
+                // let a send already in progress on the module just left
+                // finish, so that none follows the acknowledgement
+                WaitForModuleSend(leftModule, sendEpoch);
 
                 // acknowledge
                 EncodeConnectAckPacket(&Buffer);
@@ -326,6 +348,7 @@ void CM17Protocol::RxTask(void)
             if ( client != NULL )
             {
                 clients->RemoveClient(client);
+                OnMembershipChanged();
                 g_Reflector.ReleaseClients();
 
                 // acknowledge disconnection only for known clients
@@ -393,9 +416,12 @@ void CM17Protocol::TxTask(void)
 ////////////////////////////////////////////////////////////////////////////////////////
 // streams helpers
 
+// Returns true only if this packet was newly admitted: it opened a stream or
+// was accepted for late entry.
 bool CM17Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
 {
     bool newstream = false;
+    bool pending = false;
 
     // set default suffix if not already set
     if ( !Header->HasMySuffix() )
@@ -444,6 +470,7 @@ bool CM17Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
                 else if ( Header != NULL && g_Reflector.TryLateEntry(Header, client) )
                 {
                     Header = NULL;
+                    pending = true;
                 }
             }
         }
@@ -467,7 +494,34 @@ bool CM17Protocol::OnDvHeaderPacketIn(CDvHeaderPacket *Header, const CIp &Ip)
     }
 
     // done
-    return newstream;
+    return newstream || pending;
+}
+
+// Remember the first voice pair of a newly admitted stream. Returns true if
+// the same endpoint, stream ID and voice were already admitted less than
+// M17_RX_STREAM_LIFETIME ago: a late copy, received after the stream closed.
+bool CM17Protocol::IsRepeatedFirstPair(uint16 streamId, const CIp &Ip, const uint8 *pair)
+{
+    CM17RxStreamItem *rx = FindRxStream(streamId, Ip, false);
+    if ( rx == NULL )
+    {
+        // full: the voice is still passed on, only the repeat check is lost
+        if ( m_RxStreams.size() >= M17_RX_STREAMS_MAX )
+            return false;
+        rx = FindRxStream(streamId, Ip, true);
+    }
+
+    // The age counts from the first admission. A repeat does not extend it.
+    if ( rx->m_bHasFirstPair && rx->m_FirstPairTime.DurationSinceNow() <= M17_RX_STREAM_LIFETIME &&
+         ::memcmp(rx->m_FirstPair, pair, sizeof(rx->m_FirstPair)) == 0 )
+    {
+        return true;
+    }
+
+    ::memcpy(rx->m_FirstPair, pair, sizeof(rx->m_FirstPair));
+    rx->m_bHasFirstPair = true;
+    rx->m_FirstPairTime.Now();
+    return false;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -483,6 +537,7 @@ void CM17Protocol::RefreshClientCache(int iModId)
     {
         std::lock_guard<std::mutex> lock(m_ClientCache[iModId].m_Mutex);
         if ( m_ClientCache[iModId].m_bInitialized &&
+             m_ClientCache[iModId].m_uiRevision == m_uiMembershipRevision.load() &&
              m_ClientCache[iModId].m_LastRefresh.DurationSinceNow() < M17_CLIENT_CACHE_REFRESH_INTERVAL )
         {
             return;
@@ -490,10 +545,24 @@ void CM17Protocol::RefreshClientCache(int iModId)
     }
 
     // Scan clients WITHOUT holding cache lock
-    char moduleId = (char)('A' + iModId);
     std::vector<CIp> freshIps;
+    const uint32_t revision = ListModuleClients(iModId, &freshIps);
+
+    // Write results under cache lock
+    std::lock_guard<std::mutex> lock(m_ClientCache[iModId].m_Mutex);
+    m_ClientCache[iModId].m_ClientIps.swap(freshIps);
+    m_ClientCache[iModId].m_LastRefresh.Now();
+    m_ClientCache[iModId].m_uiRevision = revision;
+    m_ClientCache[iModId].m_bInitialized = true;
+}
+
+// Append the M17 clients linked to a module
+uint32_t CM17Protocol::ListModuleClients(int iModId, std::vector<CIp> *ips)
+{
+    char moduleId = (char)('A' + iModId);
 
     CClients *clients = g_Reflector.GetClients();
+    const uint32_t revision = m_uiMembershipRevision.load();    // stable while Clients is held
     int index = -1;
     CClient *client = NULL;
     while ( (client = clients->FindNextClient(PROTOCOL_M17, &index)) != NULL )
@@ -502,16 +571,39 @@ void CM17Protocol::RefreshClientCache(int iModId)
         // each packet, and the talker must hear a reply right after it stops.
         if ( client->GetReflectorModule() == moduleId )
         {
-            freshIps.push_back(client->GetIp());
+            ips->push_back(client->GetIp());
         }
     }
-    g_Reflector.ReleaseClients();
 
-    // Write results under cache lock
-    std::lock_guard<std::mutex> lock(m_ClientCache[iModId].m_Mutex);
-    m_ClientCache[iModId].m_ClientIps.swap(freshIps);
-    m_ClientCache[iModId].m_LastRefresh.Now();
-    m_ClientCache[iModId].m_bInitialized = true;
+    // The list is current: release a module change that is waiting for this
+    // send. Clients is still held, so a later change cannot be released by it.
+    m_ClientCache[iModId].m_uiSendEpoch.fetch_add(2);
+    g_Reflector.ReleaseClients();
+    return revision;
+}
+
+uint32_t CM17Protocol::ModuleSendEpoch(char module) const
+{
+    if ( module < 'A' || module >= 'A' + NB_OF_MODULES )
+        return 0;
+    return m_ClientCache[module - 'A'].m_uiSendEpoch.load();
+}
+
+// Called by the RX thread after a membership change, without any lock. The
+// change is already published, so only a send that began before it can still
+// use the old list. Wait until that send has ended or has noticed the change,
+// at most one listener later. Later sends can never prolong this wait.
+void CM17Protocol::WaitForModuleSend(char module, uint32_t current) const
+{
+    if ( module < 'A' || module >= 'A' + NB_OF_MODULES )
+        return;
+
+    const std::atomic<uint32_t> &epoch = m_ClientCache[module - 'A'].m_uiSendEpoch;
+    if ( current & 1 )
+    {
+        while ( epoch.load() == current )
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
 }
 
 void CM17Protocol::SendToModuleClients(int iModId, const CBuffer &buffer, uint16 streamId, bool hasOwner, const CIp &ownerIp, const CIp *sender)
@@ -520,14 +612,42 @@ void CM17Protocol::SendToModuleClients(int iModId, const CBuffer &buffer, uint16
     if ( iModId < 0 || iModId >= NB_OF_MODULES )
         return;
 
+    // Mark the send before the membership revision is read: a module change
+    // either sees the mark and waits, or is seen by the refresh below.
+    // The destructor clears the mark on every exit.
+    struct SendMark
+    {
+        std::atomic<uint32_t> &epoch;
+        explicit SendMark(std::atomic<uint32_t> &e) : epoch(e) { epoch.fetch_add(1); }
+        ~SendMark() { epoch.fetch_add(1); }
+    } mark(m_ClientCache[iModId].m_uiSendEpoch);
+
     // refresh the cache if stale
     RefreshClientCache(iModId);
 
     // send to cached clients (cache mutex is TX-thread-only, safe to hold during sends)
-    std::lock_guard<std::mutex> lock(m_ClientCache[iModId].m_Mutex);
-    for ( const auto &ip : m_ClientCache[iModId].m_ClientIps )
+    CM17ClientCacheItem &cache = m_ClientCache[iModId];
+    std::lock_guard<std::mutex> lock(cache.m_Mutex);
+    uint32_t revision = cache.m_uiRevision;
+    bool changed = false;
+    std::vector<CIp> current;
+    for ( const auto &ip : cache.m_ClientIps )
     {
         if ( (hasOwner && ownerIp == ip) || (sender && *sender == ip) )
+        {
+            continue;
+        }
+
+        // Membership changed during this send: from here on, skip listeners
+        // that left the module, and let a waiting module change proceed.
+        // New listeners start with the next packet.
+        if ( m_uiMembershipRevision.load() != revision )
+        {
+            current.clear();
+            revision = ListModuleClients(iModId, &current);
+            changed = true;
+        }
+        if ( changed && std::find(current.begin(), current.end(), ip) == current.end() )
         {
             continue;
         }
@@ -545,29 +665,23 @@ void CM17Protocol::CheckForMissedEOT(void)
     //
     // Trigger condition: m_bStreamActive is still true AND no upstream DV
     // frame (or last frame) has been observed on this module's output queue
-    // for MISSED_EOT_TIMEOUT seconds. The timestamp tracks upstream-side
-    // activity (see m_LastUpstreamActivityTime in cm17protocol.h for the
-    // full rationale — particularly why "M17 wire emit" was the wrong
-    // proxy and how it produced premature EOTs when ambed starved).
+    // for MISSED_EOT_TIMEOUT seconds (see m_LastUpstreamActivityTime in
+    // cm17protocol.h for why wire output is not used as the liveness proxy).
     //
-    // Sizing of MISSED_EOT_TIMEOUT: the transcoder pipeline has up to
-    // ~300 ms of latency (160 ms jitter buffer + ambed RTT). After upstream
-    // genuinely stops sending, the last DV frame takes that long to
-    // traverse the pipeline and arrive in HandleQueue, where it refreshes
-    // m_LastUpstreamActivityTime one final time and then (if it is the
-    // last frame) clears m_bStreamActive at line 735 — in which case
-    // this check can no longer fire at all.
+    // Sizing: the reflector stream itself expires STREAM_TIMEOUT (1.6 s)
+    // after its last input. This timer starts later, when that input leaves
+    // the pipeline (up to ~300 ms: jitter buffer + ambed RTT). 1.2 s lets
+    // shorter pauses and late last frames pass normally, and normally still
+    // finds the stream open, so the synthetic last frame reaches the other
+    // protocols too.
     //
-    // Normal close:  last frame arrives within ~300ms, HandleQueue clears
-    //                m_bStreamActive before the 500ms window expires — timer never fires.
-    // Timeout/crash: upstream goes silent without a last frame; jitter drains
-    //                in ~160 ms, then this timer fires 500 ms later (~660 ms
-    //                after real silence) — well under STREAM_TIMEOUT (1.6 s).
-    // New stream before timeout: the header branch in HandleQueue detects
-    //                m_bStreamActive and calls SendSyntheticEOT first.
-    static const double MISSED_EOT_TIMEOUT = 0.5;  // 500ms — must exceed worst-case
-                                                    // pipeline delay (~300ms) and be
-                                                    // well under STREAM_TIMEOUT (1.6s)
+    // A pause of 1.2 to 1.6 s can still end in a second last frame, or in
+    // more voice, for the other protocols. M17 output has one EOT per ID.
+    static const double MISSED_EOT_TIMEOUT = 1.2;
+
+    // A queued last frame normally returns within one router cycle. Past this
+    // delay the EOT is sent directly, so the output can never stay active.
+    static const double QUEUED_EOT_TIMEOUT = 0.2;
 
     // skip all mutex acquisitions when no streams are active
     if ( m_nActiveStreams.load(std::memory_order_relaxed) <= 0 )
@@ -576,26 +690,29 @@ void CM17Protocol::CheckForMissedEOT(void)
     for ( int i = 0; i < NB_OF_MODULES; i++ )
     {
         bool shouldSend = false;
+        bool queued = false;
         {
             std::lock_guard<std::mutex> lock(m_StreamsCache[i].m_Mutex);
+            queued = m_StreamsCache[i].m_Ending == CM17StreamCacheItem::Queued;
             shouldSend = m_StreamsCache[i].m_bStreamActive &&
-                         m_StreamsCache[i].m_LastUpstreamActivityTime.DurationSinceNow() > MISSED_EOT_TIMEOUT;
+                         m_StreamsCache[i].m_LastUpstreamActivityTime.DurationSinceNow() > MISSED_EOT_TIMEOUT &&
+                         (!queued || m_StreamsCache[i].m_EndingQueuedTime.DurationSinceNow() > QUEUED_EOT_TIMEOUT);
         }
         if ( shouldSend )
         {
-            SendSyntheticEOT(i);
+            SendSyntheticEOT(i, queued);
         }
     }
 }
 
-void CM17Protocol::SendSyntheticEOT(int iModId)
+// End the M17 output of a module whose last frame is missing. While the
+// reflector stream is still open, the ending goes through it and returns to
+// HandleQueue like any other last frame. Otherwise, or if direct is set, the
+// EOT is sent to the M17 listeners only.
+void CM17Protocol::SendSyntheticEOT(int iModId, bool direct)
 {
     if ( iModId < 0 || iModId >= NB_OF_MODULES )
         return;
-
-    // build a 54-byte M17 EOT packet using cached stream data (under slot lock)
-    static const uint8 CODEC2_SILENCE[8] = { 0xC0, 0x00, 0x6A, 0x43, 0x9C, 0xE4, 0x21, 0x08 };
-    uint8 tag[] = { 'M','1','7',' ' };
 
     CBuffer buffer;
     uint16 endedSid;
@@ -604,100 +721,75 @@ void CM17Protocol::SendSyntheticEOT(int iModId)
     CIp senderIp;
     const CIp *sender = NULL;   // set only on a same-SID collision
     {
-        std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
+        CM17StreamCacheItem &cache = m_StreamsCache[iModId];
+        std::lock_guard<std::mutex> lock(cache.m_Mutex);
 
-        if ( !m_StreamsCache[iModId].m_bStreamActive || m_StreamsCache[iModId].m_uiOutboundStreamId == 0 )
+        if ( !cache.m_bStreamActive || cache.m_uiOutboundStreamId == 0 )
             return;
 
-        // same exclusion as the voice frames of the transmission being ended
-        endedSid = m_StreamsCache[iModId].m_uiInternalStreamId;
-        hasOwner = m_StreamsCache[iModId].m_Owner != CM17StreamCacheItem::None;
-        ownerIp = m_StreamsCache[iModId].m_OwnerIp;
-        if ( m_StreamsCache[iModId].m_Owner == CM17StreamCacheItem::Collision )
+        if ( !direct && QueueSyntheticEOT(iModId) )
         {
-            *senderIp.GetSockAddr() = m_StreamsCache[iModId].m_dvHeader.GetOrigin().endpoint;
+            cache.m_Ending = CM17StreamCacheItem::Queued;
+            cache.m_EndingQueuedTime.Now();
+            std::cout << "M17 synthetic EOT queued for module " << (char)('A' + iModId)
+                      << " sid " << cache.m_uiOutboundStreamId << std::endl;
+            return;
+        }
+
+        // same exclusion as the voice frames of the transmission being ended
+        endedSid = cache.m_uiInternalStreamId;
+        hasOwner = cache.m_Owner != CM17StreamCacheItem::None;
+        ownerIp = cache.m_OwnerIp;
+        if ( cache.m_Owner == CM17StreamCacheItem::Collision )
+        {
+            *senderIp.GetSockAddr() = cache.m_dvHeader.GetOrigin().endpoint;
             sender = &senderIp;
         }
 
-        buffer.Set(tag, sizeof(tag));
-
-        uint16 streamId = m_StreamsCache[iModId].m_uiOutboundStreamId;
-        buffer.Append((uint8)HIBYTE(streamId));
-        buffer.Append((uint8)LOBYTE(streamId));
-
-        uint8 dest[6];
-        EncodeCallsign(m_StreamsCache[iModId].m_dvHeader.GetUrCallsign(), dest);
-        buffer.Append(dest, 6);
-
-        uint8 source[6];
-        EncodeCallsign(m_StreamsCache[iModId].m_dvHeader.GetMyCallsign(), source);
-        buffer.Append(source, 6);
-
-        buffer.Append((uint8)0);
-        buffer.Append((uint8)M17_FRAMETYPE_VOICE);
-
-        for ( int i = 0; i < 14; i++ )
-            buffer.Append((uint8)0);
-
-        uint16 seqWithEOT = (m_StreamsCache[iModId].m_uiFrameSequence & 0x7FFF) | 0x8000;
-        buffer.Append((uint8)HIBYTE(seqWithEOT));
-        buffer.Append((uint8)LOBYTE(seqWithEOT));
-
-        buffer.Append((uint8 *)CODEC2_SILENCE, 8);
-        buffer.Append((uint8 *)CODEC2_SILENCE, 8);
-
-        // CRC over bytes 0..51
-        AppendCrc(&buffer);
+        // carries the frame still waiting for its pair, if any
+        CDvLastFramePacket last(M17_CODEC2_SILENCE, endedSid, 0);
+        last.SetModuleId((char)('A' + iModId));
+        EncodeDvLastFramePacket(last, cache.m_uiOutboundStreamId, &buffer);
 
         std::cout << "M17 synthetic EOT sent for module " << (char)('A' + iModId)
-                  << " sid " << streamId << std::endl;
+                  << " sid " << cache.m_uiOutboundStreamId << std::endl;
 
-        if ( m_StreamsCache[iModId].m_bStreamActive )
-        {
-            m_StreamsCache[iModId].m_bStreamActive = false;
-            m_nActiveStreams.fetch_sub(1, std::memory_order_relaxed);
-        }
-        m_StreamsCache[iModId].m_bHasPendingCodec2 = false;
-        m_StreamsCache[iModId].m_uiFrameSequence = 0;
+        cache.m_Ending = CM17StreamCacheItem::Ended;
+        cache.m_bStreamActive = false;
+        m_nActiveStreams.fetch_sub(1, std::memory_order_relaxed);
     } // slot lock released before network I/O
 
     // send to every client that received this transmission
     // (each listener needs the EOT to close its stream state machine)
     SendToModuleClients(iModId, buffer, endedSid, hasOwner, ownerIp, sender);
+}
 
-    // Also push a CDvLastFramePacket into the reflector stream so the router
-    // distributes it to all other protocols (DCS, DExtra, etc.). Without this,
-    // cross-mode listeners never receive the EOT.
-    static const uint8 CODEC2_SILENCE_FRAME[8] = { 0xC0, 0x00, 0x6A, 0x43, 0x9C, 0xE4, 0x21, 0x08 };
-    char moduleChar = (char)('A' + iModId);
-    CPacketStream *stream = g_Reflector.GetStream(moduleChar);
-    if ( stream != NULL )
-    {
-        // Read the internal stream ID and the generation that sent the cached
-        // header under the slot lock (already released above). A successor can
-        // reuse the stream ID, but never the generation.
-        uint16 internalSid;
-        uint64_t generation;
-        {
-            std::lock_guard<std::mutex> lock(m_StreamsCache[iModId].m_Mutex);
-            internalSid = m_StreamsCache[iModId].m_uiInternalStreamId;
-            generation = m_StreamsCache[iModId].m_dvHeader.GetOrigin().generation;
-        }
+// Insert a last frame in the reflector stream, so that the router distributes
+// it to all protocols, M17 included. Fails if the opening that sent the cached
+// header has closed: a successor can reuse the stream ID, but never the
+// generation. Caller holds the slot mutex (lock order: slot mutex, stream lock).
+bool CM17Protocol::QueueSyntheticEOT(int iModId)
+{
+    CPacketStream *stream = g_Reflector.GetStream((char)('A' + iModId));
+    if ( stream == NULL )
+        return false;
 
-        CDvLastFramePacket *lastFrame = new CDvLastFramePacket(CODEC2_SILENCE_FRAME, internalSid, 0);
-        stream->Lock();
-        if ( !g_Reflector.IsStopping() && stream->IsOpen() && stream->PublicationOpenLocked() &&
-             stream->GetStreamId() == internalSid &&
-             stream->ReservationLocked().generation == generation )
-        {
-            stream->push(lastFrame);  // push directly to stream queue (bypass codec)
-        }
-        else
-        {
-            delete lastFrame;  // stream already closed or reused — discard
-        }
-        stream->Unlock();
-    }
+    const CM17StreamCacheItem &cache = m_StreamsCache[iModId];
+    const auto &origin = cache.m_dvHeader.GetOrigin();
+    std::unique_ptr<CPacket> last(new CDvLastFramePacket(M17_CODEC2_SILENCE, cache.m_uiInternalStreamId, 0));
+
+    // A stream from a native XLX peer must not be relayed to other peers
+    if ( !origin.local )
+        last->SetRemotePeerOrigin();
+
+    stream->Lock();
+    const bool open = !g_Reflector.IsStopping() && stream->IsOpen() && stream->PublicationOpenLocked() &&
+                      stream->GetStreamId() == cache.m_uiInternalStreamId &&
+                      stream->ReservationLocked().generation == origin.generation;
+    if ( open )
+        stream->PushOwned(std::move(last));  // directly to the stream queue (bypass codec)
+    stream->Unlock();
+    return open;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -738,7 +830,8 @@ void CM17Protocol::HandleQueue(void)
             }
             if ( needsSyntheticEOT )
             {
-                SendSyntheticEOT(iModId);
+                // its reflector stream is gone: end the M17 output directly
+                SendSyntheticEOT(iModId, true);
             }
         }
 
@@ -767,10 +860,7 @@ void CM17Protocol::HandleQueue(void)
                 // update local stream cache
                 m_StreamsCache[iModId].m_dvHeader = CDvHeaderPacket((const CDvHeaderPacket &)*packet);
                 m_StreamsCache[iModId].m_uiInternalStreamId = packet->GetStreamId();
-                m_StreamsCache[iModId].m_uiOutboundStreamId = m_StreamsCache[iModId].m_uiNextStreamId++;
-                if ( m_StreamsCache[iModId].m_uiNextStreamId == 0 )
-                    m_StreamsCache[iModId].m_uiNextStreamId = 1;
-                m_StreamsCache[iModId].m_uiFrameSequence = 0;
+                m_StreamsCache[iModId].NewOutboundStream();
                 m_StreamsCache[iModId].m_bHasPendingCodec2 = false;
                 m_StreamsCache[iModId].ResetStats();
 
@@ -811,9 +901,18 @@ void CM17Protocol::HandleQueue(void)
             // check if it's a last frame
             else if ( packet->IsLastPacket() )
             {
-                EncodeDvLastFramePacket((const CDvLastFramePacket &)*packet,
-                                         m_StreamsCache[iModId].m_uiOutboundStreamId,
-                                         &buffer);
+                if ( m_StreamsCache[iModId].m_Ending == CM17StreamCacheItem::Ended )
+                {
+                    // this wire stream ID already had its EOT
+                    m_StreamsCache[iModId].m_bHasPendingCodec2 = false;
+                }
+                else
+                {
+                    EncodeDvLastFramePacket((const CDvLastFramePacket &)*packet,
+                                             m_StreamsCache[iModId].m_uiOutboundStreamId,
+                                             &buffer);
+                    m_StreamsCache[iModId].m_Ending = CM17StreamCacheItem::Ended;
+                }
             }
             // otherwise, just a regular DV frame
             else if ( packet->IsDvFrame() )
@@ -823,6 +922,14 @@ void CM17Protocol::HandleQueue(void)
 
                 if ( dvPacket->HasCodec2Data() )
                 {
+                    // Voice resumed after the EOT and completes a pair:
+                    // continue under a new wire stream ID. The reflector
+                    // stream and its generation are unchanged.
+                    if ( m_StreamsCache[iModId].m_Ending == CM17StreamCacheItem::Ended &&
+                         m_StreamsCache[iModId].m_bHasPendingCodec2 )
+                    {
+                        m_StreamsCache[iModId].NewOutboundStream();
+                    }
                     EncodeDvFramePacket(*dvPacket,
                                         m_StreamsCache[iModId].m_uiOutboundStreamId,
                                         &buffer);
@@ -929,6 +1036,7 @@ void CM17Protocol::HandleKeepalives(void)
     for ( size_t i = 0; i < toRemove.size(); i++ )
     {
         clients->RemoveClient(toRemove[i]);
+        OnMembershipChanged();
     }
     g_Reflector.ReleaseClients();
 }
@@ -1204,12 +1312,12 @@ void CM17Protocol::LogUnsupportedStream(const CBuffer &Buffer, const CIp &Ip)
 }
 
 // Find the inbound state for a stream, optionally creating it. Entries
-// idle for more than 5 seconds are discarded first.
+// idle for more than M17_RX_STREAM_LIFETIME are discarded first.
 CM17RxStreamItem *CM17Protocol::FindRxStream(uint16 streamId, const CIp &Ip, bool create)
 {
     for ( auto it = m_RxStreams.begin(); it != m_RxStreams.end(); )
     {
-        if ( it->m_LastSeen.DurationSinceNow() > 5.0 )
+        if ( it->m_LastSeen.DurationSinceNow() > M17_RX_STREAM_LIFETIME )
             it = m_RxStreams.erase(it);
         else
             ++it;

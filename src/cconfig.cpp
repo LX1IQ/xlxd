@@ -154,6 +154,24 @@ static std::string Upper(std::string str)
     return str;
 }
 
+// text from the file goes to the log only if it looks like a setting name.
+// The limit is below JSON_APIKEY_MIN, so a whole API key never passes.
+static bool IsLoggableName(const std::string &name)
+{
+    if ( name.empty() || name.size() > 24 )
+    {
+        return false;
+    }
+    for ( char c : name )
+    {
+        if ( !::isalnum((unsigned char)c) && c != '_' )
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // a hostname: labels of letters, digits and hyphens, separated by dots,
 // each 1 to 63 characters and not starting or ending with a hyphen
 static bool IsHostname(const std::string &text)
@@ -516,9 +534,15 @@ bool CConfig::ReadFile(void)
         const SConfigKey *key = (equals == std::string::npos) ? NULL : FindKey(section, name);
         if ( key == NULL )
         {
-            // a mistyped key name in [JSON] could be the API key line, so the value stays out of the log
-            std::cout << "Config: line " << lineNumber << " ignored, unknown setting in [" << section << "]: "
-                      << ((section == "JSON") ? name : line) << std::endl;
+            // this could be a misplaced API key line, so never log the value or the line itself
+            if ( equals == std::string::npos || !IsLoggableName(name) )
+            {
+                std::cout << "Config: line " << lineNumber << " ignored, malformed line (content not shown)" << std::endl;
+                continue;
+            }
+            std::cout << "Config: line " << lineNumber << " ignored, unknown setting in ["
+                      << ((section.empty() || IsLoggableName(section)) ? section : "?") << "]: "
+                      << name << std::endl;
             continue;
         }
 
@@ -543,16 +567,8 @@ bool CConfig::ReadFile(void)
             {
                 std::cout << key->fMin << " to " << key->fMax;
             }
-            // never echo the key itself
-            if ( key->kind != KIND_APIKEY )
-            {
-                std::cout << "): " << text;
-            }
-            else
-            {
-                std::cout << ")";
-            }
-            std::cout << std::endl;
+            // never echo the rejected value, it could be a secret entered at the wrong setting
+            std::cout << ")" << std::endl;
             continue;
         }
         values[id] = value;
@@ -596,6 +612,13 @@ void CConfig::ReportRestartNeeded(void) const
         std::string id = KeyId(key);
         if ( key.bStartup && m_Values.at(id) != m_StartValues.at(id) )
         {
+            if ( key.kind == KIND_APIKEY )
+            {
+                // never write the old or new key to the log
+                std::cout << "Config: " << key.name << " changed (value not shown)"
+                          << ", still using the start-up setting until a restart" << std::endl;
+                continue;
+            }
             std::cout << "Config: " << key.name << " changed to " << m_Values.at(id)
                       << ", still using " << m_StartValues.at(id) << " until a restart" << std::endl;
         }

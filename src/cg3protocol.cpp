@@ -284,7 +284,7 @@ void CG3Protocol::ConfigTask(void)
         {
             if (memcmp(&Buffer.data()[8], "        ", 8) == 0)
             {
-                Call.SetCallsign(GetReflectorCallsign(), 8);
+                Call.SetCallsign(GetReflectorCallsign().GetText().c_str(), 8);
             }
             else
             {
@@ -328,15 +328,15 @@ void CG3Protocol::ConfigTask(void)
 
             // UR
             Buffer.resize(8);
-            Buffer.Append((uint8 *)(const char *)Call, CALLSIGN_LEN - 1);
+            Buffer.Append((uint8 *)Call.GetText().c_str(), CALLSIGN_LEN - 1);
             Buffer.Append((uint8)module);
 
             // RPT1
-            Buffer.Append((uint8 *)(const char *)GetReflectorCallsign(), CALLSIGN_LEN - 1);
+            Buffer.Append((uint8 *)GetReflectorCallsign().GetText().c_str(), CALLSIGN_LEN - 1);
             Buffer.Append((uint8)'G');
 
             // RPT2
-            Buffer.Append((uint8 *)(const char *)GetReflectorCallsign(), CALLSIGN_LEN - 1);
+            Buffer.Append((uint8 *)GetReflectorCallsign().GetText().c_str(), CALLSIGN_LEN - 1);
 
             if (isRepeaterCall)
             {
@@ -543,7 +543,7 @@ void CG3Protocol::HandleQueue(void)
         if ( (owner != NULL) && isHeader )
         {
             const CDvHeaderPacket::Origin &o = ((const CDvHeaderPacket *)packet)->GetOrigin();
-            stamped = o.hasOwner && (o.generation != 0) &&
+            stamped = o.hasOwner && (o.generation != 0) && (o.protocol == PROTOCOL_G3) &&
                       (o.module == packet->GetModuleId()) && (o.streamId == packet->GetStreamId());
             origin = o.endpoint;
             owner->addr = origin.sin_addr.s_addr;
@@ -563,10 +563,10 @@ void CG3Protocol::HandleQueue(void)
             CClient *client = NULL;
             while ( (client = clients->FindNextClient(PROTOCOL_G3, &index)) != NULL )
             {
-                // Protocol identity: the origin is exactly this terminal's
-                // registered endpoint (address and G3 port). Clients of other
-                // protocols at the same address have their own endpoint.
-                // This does not depend on the stream still being open.
+                // Sender identity: a G3 client opened the stream from exactly
+                // this terminal's registered endpoint. A client of another
+                // protocol is never the terminal, not even at the same address
+                // and port. This does not depend on the stream still being open.
                 const bool sender = stamped &&
                                     (client->GetIp().GetAddr() == origin.sin_addr.s_addr) &&
                                     (client->GetIp().GetPort() == origin.sin_port);

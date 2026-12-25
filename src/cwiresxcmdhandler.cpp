@@ -74,7 +74,7 @@ bool CWiresxCmdHandler::Init(void)
 {
     // fill our wiresx info
     m_ReflectorWiresxInfo.SetCallsign(g_Reflector.GetCallsign());
-    m_ReflectorWiresxInfo.SetNode(g_Reflector.GetCallsign());
+    m_ReflectorWiresxInfo.SetNode(g_Reflector.GetCallsign().GetText().c_str());
     m_ReflectorWiresxInfo.SetName("Reflector");
 
     // reset stop flag

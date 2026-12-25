@@ -27,6 +27,7 @@
 #ifndef cm17protocol_h
 #define cm17protocol_h
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -65,6 +66,11 @@ typedef uint64_t uint64;
 // Client cache refresh interval in seconds
 #define M17_CLIENT_CACHE_REFRESH_INTERVAL   1.0
 
+// Inbound stream records: idle lifetime in seconds, and the number of records
+// above which no further first voice pair is remembered
+#define M17_RX_STREAM_LIFETIME  5.0
+#define M17_RX_STREAMS_MAX      128
+
 ////////////////////////////////////////////////////////////////////////////////////////
 // class
 
@@ -73,7 +79,7 @@ class CM17StreamCacheItem
 public:
     CM17StreamCacheItem() : m_uiOutboundStreamId(0), m_uiInternalStreamId(0), m_uiNextStreamId(1),
                             m_uiFrameSequence(0), m_bHasPendingCodec2(false),
-                            m_Owner(None), m_bStreamActive(false), m_uiPacketsIn(0), m_uiPacketsTranscoded(0)
+                            m_Owner(None), m_bStreamActive(false), m_Ending(Open), m_uiPacketsIn(0), m_uiPacketsTranscoded(0)
     {
         ::memset(m_uiPendingCodec2, 0, sizeof(m_uiPendingCodec2));
         // seed with a random starting value so different modules don't start at the same ID
@@ -96,6 +102,16 @@ public:
         m_uiPacketsTranscoded = 0;
     }
 
+    // Assign the next M17 wire stream ID (never 0), starting at frame number 0
+    void NewOutboundStream(void)
+    {
+        m_uiOutboundStreamId = m_uiNextStreamId++;
+        if ( m_uiNextStreamId == 0 )
+            m_uiNextStreamId = 1;
+        m_uiFrameSequence = 0;
+        m_Ending = Open;
+    }
+
     // Header of the transmission being sent. Written by the TX thread only:
     // callsigns, sender endpoint and generation must stay together.
     CDvHeaderPacket m_dvHeader;
@@ -110,6 +126,16 @@ public:
     CIp             m_OwnerIp;
     enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;
     bool            m_bStreamActive;        // true after first voice frame sent, false after EOT
+
+    // Ending of the current wire stream ID. Exactly one EOT per ID:
+    // Open   - none sent. The next last frame is encoded.
+    // Queued - a synthetic last frame was inserted in the reflector stream.
+    //          The EOT is encoded when it returns, or sent directly if it
+    //          does not return in time.
+    // Ended  - EOT sent. Any further last frame is dropped, and voice that
+    //          resumes continues under a new wire stream ID.
+    enum Ending : uint8 { Open, Queued, Ended } m_Ending;
+    CTimePoint      m_EndingQueuedTime;
 
     // Timer tracking last upstream DV-frame / last-frame received for this
     // module's M17 output path. Used by CheckForMissedEOT to detect
@@ -133,32 +159,44 @@ public:
 class CM17ClientCacheItem
 {
 public:
-    CM17ClientCacheItem()     { m_bInitialized = false; }
+    CM17ClientCacheItem() : m_bInitialized(false), m_uiRevision(0), m_uiSendEpoch(0) {}
     ~CM17ClientCacheItem()    {}
 
     std::vector<CIp>    m_ClientIps;
     CTimePoint          m_LastRefresh;
     std::mutex          m_Mutex;
     bool                m_bInitialized;
+    uint32_t            m_uiRevision;       // membership revision the list was built from
+
+    // Odd while the TX thread selects and sends to this module's listeners.
+    // Changes when that send ends, or no longer uses a list from before the
+    // latest membership change. Written by the TX thread only.
+    std::atomic<uint32_t>   m_uiSendEpoch;
 };
 
 // Per inbound stream state, touched by the RX thread only
 class CM17RxStreamItem
 {
 public:
-    CM17RxStreamItem() : m_uiStreamId(0), m_bRejectLogged(false) {}
+    CM17RxStreamItem() : m_uiStreamId(0), m_bRejectLogged(false), m_bHasFirstPair(false) {}
 
     uint16          m_uiStreamId;
     CIp             m_Ip;
     bool            m_bRejectLogged;        // unsupported TYPE already logged
     CTimePoint      m_LastSeen;
+
+    // First voice pair of an admitted stream. A late copy of that packet can
+    // open the stream again after it closed, but must not repeat its voice.
+    uint8           m_FirstPair[16];
+    bool            m_bHasFirstPair;
+    CTimePoint      m_FirstPairTime;
 };
 
 class CM17Protocol : public CProtocol
 {
 public:
     // constructor
-    CM17Protocol() : m_nActiveStreams(0) {};
+    CM17Protocol() : m_uiMembershipRevision(0), m_nActiveStreams(0) {};
 
     // destructor
     virtual ~CM17Protocol() {};
@@ -178,17 +216,23 @@ protected:
 
     // client cache helpers
     void RefreshClientCache(int iModId);
+    uint32_t ListModuleClients(int iModId, std::vector<CIp> *);                // returns the membership revision; TX only, during a send
+    void OnMembershipChanged(void)  { m_uiMembershipRevision.fetch_add(1); }   // Clients lock held
+    uint32_t ModuleSendEpoch(char module) const;                               // Clients lock held
+    void WaitForModuleSend(char module, uint32_t epoch) const;                 // Clients lock NOT held
     void SendToModuleClients(int iModId, const CBuffer &buffer, uint16 streamId, bool hasOwner, const CIp &ownerIp, const CIp *sender = NULL);
 
     // M17 EOT synthesis — sends EOT when a stream ends without a proper last frame
     void CheckForMissedEOT(void);
-    void SendSyntheticEOT(int iModId);
+    void SendSyntheticEOT(int iModId, bool direct);
+    bool QueueSyntheticEOT(int iModId);
 
     // keepalive helpers
     void HandleKeepalives(void);
 
     // stream helpers
     bool OnDvHeaderPacketIn(CDvHeaderPacket *, const CIp &);
+    bool IsRepeatedFirstPair(uint16, const CIp &, const uint8 *);
 
     // packet decoding helpers
     bool IsValidConnectPacket(const CBuffer &, CCallsign *, char *, bool *);
@@ -235,6 +279,10 @@ protected:
 
     // for client caching - avoids repeated GetClients() lock/unlock per packet
     std::array<CM17ClientCacheItem, NB_OF_MODULES>    m_ClientCache;
+
+    // Incremented under the Clients lock whenever an M17 client joins, leaves
+    // or changes module. A client cache built from another value is stale.
+    std::atomic<uint32_t>   m_uiMembershipRevision;
 
     // active stream count — when 0, CheckForMissedEOT skips all mutex acquisitions
     std::atomic<int>    m_nActiveStreams;

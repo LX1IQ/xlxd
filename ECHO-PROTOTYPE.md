@@ -1,15 +1,17 @@
-# Native D-Star echo — experimental alpha
+# Native D-Star echo — experimental
 
 XLXD can record a local **DCS, DExtra or DPlus** transmission and play it
 back only to the originating client. Playback preserves native AMBE voice
 and slow data without transcoding. Other protocols and reflector interlinks
-cannot use echo. Validation so far is offline only. Keep echo disabled in
-production pending hardware and RF testing.
+cannot use echo. A first functional test with real equipment passed for all
+three protocols, see [Field test](#field-test). Echo remains experimental and
+is disabled by default.
 
 This is an experimental extension of the DCS prototype at `4580e45` on
 `feature/native-echo`. The base is upstream XLXD 2.7.2, archive commit
 `5428e412f15df6c4a3d6504069d94526f66ccd42`. Existing GPL notices are retained.
-No external XLXEcho source was incorporated. The version remains 2.7.2.
+No external XLXEcho source was incorporated. This extension is included in
+XLXD 2.7.3-beta.1.
 
 ## Configuration
 
@@ -25,7 +27,7 @@ PLAYBACK_DELAY_MS=1000
 
 | Setting | Meaning |
 | --- | --- |
-| `ENABLE` | Use `0` for normal operation or `1` for isolated echo testing. |
+| `ENABLE` | Use `0` for normal operation or `1` for echo testing. |
 | `MODULE` | Choose one available module letter dedicated to echo. |
 | `MAX_RECORDING_SECONDS` | Limit each recording to 1–120 seconds. |
 | `PLAYBACK_DELAY_MS` | Wait 500–5000 ms after stream close before playback. |
@@ -94,11 +96,41 @@ Historical receivers may handle these boundaries differently.
 
 Offline memory checks covered repeated recording and cancellation cycles.
 Full daemon shutdown and concurrent peer cleanup during stream close remain
-unverified. Live AMBEd operation on ordinary modules also needs testing.
+unverified.
 
 Offline tests use synthetic packets, in-memory send capture and no live
 reflector. Hardware receive turnaround, real network timing, socket platform
 support for per-message IP_TOS, and receiver behavior under loss still need
-independent validation. Test native DCS, DExtra revisions and DPlus REF/XRF
-clients, including unlink during playback and other clients on the module.
-Verify module isolation before any separately authorized live testing.
+independent validation. Verify that the module is not interlinked before you
+enable echo.
+
+## Field test
+
+On 25 December 2026, echo was tested on module Z of a public reflector running
+2.7.3-beta.1, with the default recording limit and playback delay. The operator
+heard the returned audio with every protocol.
+
+| Protocol | Equipment | Recordings in the log | Result |
+| --- | --- | --- | --- |
+| DCS | Not recorded | 2 | Audio returned |
+| DExtra | Pi-Star | 1 | Audio returned |
+| DPlus | BabyStar | 3 | Audio returned |
+
+The recordings were open for 2 to 4 seconds. The log shows that none of them
+requested an AMBEd channel or opened a stream on another module. XLXD does not
+log the playback itself, so the returned audio is confirmed by the operator only.
+
+With echo enabled, 36 transcoded calls on ordinary modules also completed
+without a lost AMBEd packet. All were shorter than six seconds, and none ran in
+parallel.
+
+**Not recorded:** the exact playback delay, the callsign shown during playback,
+and whether each recording was returned only once.
+
+**Not tested:**
+
+- A second station on the echo module, during recording or playback
+- Calls on another module during playback
+- Unlink during playback
+- Recordings longer than the limit, and many recordings in a row
+- Different DExtra revisions, and DPlus REF and XRF clients separately

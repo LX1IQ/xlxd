@@ -66,12 +66,13 @@ public:
     void Set(CDvHeaderPacket *header, CClient *client);
     void Clear(void);
 
-    // Native echo must never fall back to another sender by stream ID alone.
+    // Never match another sender by stream ID alone. Always compare address and
+    // port, and also the protocol unless the caller passes PROTOCOL_NONE.
     // Use values captured at admission, never dereference a borrowed client here.
     bool MatchesSource(int protocol, const CIp *ip) const
     {
-        return protocol == PROTOCOL_NONE ||
-            (protocol == m_SourceProtocol && ip && m_SourceIp == *ip);
+        return ip && m_SourceIp == *ip &&
+            (protocol == PROTOCOL_NONE || protocol == m_SourceProtocol);
     }
 
     // state queries

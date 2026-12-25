@@ -91,6 +91,7 @@ bool CPacketStream::Open(const CDvHeaderPacket &DvHeader, CClient *client)
         origin.endpoint = *m_CachedOwnerIp.GetSockAddr();
         origin.streamId = DvHeader.GetStreamId();
         origin.module = DvHeader.GetRpt2Module();
+        origin.protocol = (uint8)client->GetProtocol();
         origin.local = DvHeader.IsLocalOrigin();
         origin.hasOwner = true;
         m_bOpen = true;

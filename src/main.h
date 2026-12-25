@@ -49,7 +49,7 @@
 #define VERSION_MAJOR                   2
 #define VERSION_MINOR                   7
 #define VERSION_REVISION                3
-#define VERSION_SUFFIX                  "-alpha.3"
+#define VERSION_SUFFIX                  "-beta.1"
 
 // Keep wire versions numeric and derive both text forms at compile time.
 #define XLXD_STRINGIFY_IMPL(x) #x

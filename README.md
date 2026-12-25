@@ -102,9 +102,40 @@ xlxd checks `xlxd.ini` every 3 minutes and reloads it when it changes. Most sett
 
 ---
 
+## Important: Start Limit under systemd
+
+When it starts, xlxd downloads the DMR, YSF and NXDN lists before it reports that it is ready. systemd allows 90 seconds for this by default. If the servers answer very slowly, this is not enough: systemd stops the start and tries again, and this repeats for as long as the servers are slow.
+
+In a test with three very slow downloads, systemd gave up after 90 seconds. With a limit of 360 seconds, xlxd was ready after 180 seconds. **We recommend a limit of 360 seconds.**
+
+Since 2.7.3-beta.1, `scripts/xlxd.service` contains this limit. **Existing installations keep their installed service file,** because `make install` does not change it. If you have changed that file, do not copy the new one over it.
+
+Check your limit:
+
+```bash
+systemctl show -p TimeoutStartUSec xlxd
+```
+
+`TimeoutStartUSec=6min`, a longer time or `infinity` is right. **If the time is shorter, for example `1min 30s`, change it.** Run `systemctl edit xlxd`. This opens a drop-in, a small file that adds settings to your service file and does not replace it. Keep all lines that are already there. Add these two lines below them, but above the comment `Edits below this comment will be discarded`:
+
+```ini
+[Service]
+TimeoutStartSec=360
+```
+
+Save, and check the limit again. If it is still too short, another drop-in sets it: `systemctl cat xlxd` shows all files that are used. The reflector keeps running, and the new limit applies from the next start.
+
+- **Check this after an upgrade too.**
+- **360 seconds is not a guarantee.** If name lookups (DNS) and several downloads are very slow at the same time, a start can take even longer. systemd then stops it and tries again, as before. In that case, check the DNS and Internet connection of the server.
+- The setting changes neither the time allowed for stopping nor the automatic restart after a crash.
+
+---
+
 ## Important: AMBEd Update Required for XLX v2.6.0+
 
-**If you are upgrading to XLX v2.6.0 or later, you MUST also update your AMBEd (AMBE transcoder daemon).**
+**If you are upgrading from a version older than XLX v2.6.0, you MUST also update your AMBEd (AMBE transcoder daemon).**
+
+Upgrading from 2.7.2 or a recent 2.7.3 alpha does not require an AMBEd update, if you use the AMBEd delivered with that version.
 
 ### Version Compatibility
 
@@ -124,24 +155,57 @@ xlxd checks `xlxd.ini` every 3 minutes and reloads it when it changes. Most sett
 
 ### Upgrade Steps
 
-1. Update XLX:
+Read the release notes of the new version first. If you upgrade from a version before 2.7.0, also read "Command Line Change in XLX v2.7.0" above. Run the commands from step 3 on as root.
+
+1. Save `/xlxd/xlxd`, all settings in `/xlxd` and your service configuration, so that you can go back. This command shows the service file and all drop-ins. Save every file it names, and note if there is no drop-in:
+   ```bash
+   systemctl show -p FragmentPath -p DropInPaths xlxd
+   ```
+
+2. Get the new version and build XLX. The reflector can keep running:
    ```bash
    cd xlxd
-   git pull
-   cd src && make clean && make && make install
+   git fetch https://github.com/LX1IQ/xlxd.git tag v2.7.3-beta.1
+   git checkout v2.7.3-beta.1
+   cd src && make clean && make
+   ```
+   The version comes directly from `LX1IQ/xlxd`. **This also works if your source folder was cloned from `LX3JL/xlxd`,** and it does not change your Git remotes. `git pull` and `git fetch --tags` normally ask only the repository your folder was cloned from, so they may not find this version. For another version, use its tag in both lines.
+
+   **Only if you upgrade from a version older than 2.6.0,** build AMBEd too, in the folder `ambed`:
+   ```bash
+   make clean && make
    ```
 
-2. Update AMBEd:
+3. Check the start limit of the service, see "Start Limit under systemd" above.
+
+4. Stop the service before you replace the program:
    ```bash
-   cd xlxd/ambed
-   make clean && make && make install
+   systemctl stop xlxd
+   pgrep -x xlxd
+   ```
+   The second command must show nothing. **If a process is left, do not replace the program.**
+
+5. Install XLX, in the folder `src`:
+   ```bash
+   make install
+   ```
+   This keeps your existing settings and does not change your installed service file.
+
+6. **Only if you upgrade from a version older than 2.6.0,** update AMBEd too, in the folder `ambed`. Save `/ambed` first. Here too, `pgrep` must show nothing before you install:
+   ```bash
+   systemctl stop ambed
+   pgrep -x ambed
+   make install
+   systemctl start ambed
    ```
 
-3. Restart both services:
+7. Start XLX and check the log. It must show the new version and then `started and listening`:
    ```bash
-   systemctl restart ambed
-   systemctl restart xlxd
+   systemctl start xlxd
+   journalctl -u xlxd -n 100
    ```
+
+To go back, stop the service and check that no process is left. Restore the saved program and your original service configuration, and remove a drop-in that did not exist before. Then run `systemctl daemon-reload` and start the service.
 
 ### Current Transcoding Support (v2.6.0 + AMBEd v1.4.0)
 
@@ -322,7 +386,7 @@ apt-get install build-essential
 
 #### Download and compile the XLX sources
 ```bash
-git clone https://github.com/LX3JL/xlxd.git
+git clone https://github.com/LX1IQ/xlxd.git
 cd xlxd/src/
 ```
 
@@ -360,11 +424,19 @@ says which ones need one.
 cp ~/xlxd/scripts/xlxd.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable xlxd
+systemctl show -p TimeoutStartUSec xlxd
 ```
+
+The last command must show `6min`. If the time is shorter, see "Start Limit under systemd" above.
 
 See `scripts/README.md` for details, and for systems without systemd.
 
-#### Download DMR ID database
+#### DMR, YSF and NXDN lists
+Nothing to do. xlxd downloads these lists itself, at every start and then at regular
+intervals: DMR and YSF every 3 hours, NXDN every 12 hours. They are kept in memory only.
+
+Only if you set `DMRIDDB_USE_RLX_SERVER` to 0 in `main.h` before compiling, xlxd reads the
+DMR list from a local file, which you have to provide:
 ```bash
 wget -O /xlxd/dmrid.dat http://xlxapi.rlx.lu/api/exportdmr.php
 ```
@@ -661,11 +733,11 @@ NX00100 192.168.1.100:41400 B
 
 ### NXDN ID Database
 
-XLX automatically downloads and caches the NXDN user database every 12 hours. This allows XLX to display callsigns instead of numeric NXDN IDs when users transmit.
+XLX downloads the NXDN user database at every start and then every 12 hours, and keeps it in memory only. This allows XLX to display callsigns instead of numeric NXDN IDs when users transmit.
 
 **Data Sources:**
-- Primary: `http://database.radioid.net/static/nxdn.csv`
-- Fallback: `http://www.pistar.uk/downloads/NXDN.csv`
+- Primary: `http://xlxapi.rlx.lu/api/exportnxdn.php`
+- Fallback: `http://database.radioid.net/static/nxdn.csv`
 
 The user-agent is set to `XLX {version} NXDN Client Updater` to properly identify XLX to the upstream servers.
 
@@ -676,14 +748,14 @@ Configuration in `main.h`:
 #define NXDNIDDB_REFRESH_RATE           720     // in minutes (12 hours)
 ```
 
-The local file path can be changed with `NXDNIDDB_PATH` in `[Files]` in `xlxd.ini`.
+The local file path can be changed with `NXDNIDDB_PATH` in `[Files]` in `xlxd.ini`. It is only used if `NXDNIDDB_USE_RLX_SERVER` is 0.
 
 ### Notes
 
 - NXDN IDs are 16-bit (1-65535), represented as 5-digit strings
 - The NXDN reflector must be accessible from your XLX server
 - NXDN peers appear alongside other peers in the dashboard
-- User callsigns are looked up from the NXDN ID database (falls back to "NXDNnnnnn" if not found)
+- User callsigns are looked up from the NXDN ID database (falls back to "N" and the 5-digit ID if not found)
 
 ---
 

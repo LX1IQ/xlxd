@@ -915,6 +915,22 @@ CStreamReservation CReflector::GetPromotedStream(uint16 streamId, bool cancelWai
     return {};
 }
 
+// True while this source waits for late entry or its promoted stream is open.
+bool CReflector::HasPendingEntry(uint16 streamId, int protocol, const CIp *ip)
+{
+    for ( int i = 0; i < NB_OF_MODULES; i++ )
+    {
+        std::lock_guard<std::mutex> lock(m_PendingMutex[i]);
+        const CPendingEntry &pending = m_PendingEntries[i];
+        if ( pending.IsActive() && !pending.IsExpired() &&
+             pending.GetStreamId() == streamId && pending.MatchesSource(protocol, ip) )
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Called only for an actual removal under Clients, never during destruction.
 void CReflector::ForgetClient(CClient *client)
 {
@@ -2259,10 +2275,8 @@ void CReflector::WriteXmlFile(std::ofstream &xmlFile, std::uint64_t *sampled)
     xmlFile << "<Version>" XLXD_VERSION_TEXT "</Version>\n"
                "<ReleaseVersion>" XLXD_RELEASE_VERSION "</ReleaseVersion>" << std::endl;
     
-    // Conversion writes a scratch buffer. Keep it private to the reporter
-    // while protocol threads copy the shared callsign for heard users.
-    CCallsign callsign(m_Callsign);
-    const char *name = callsign;
+    const CCallsignText callsign = m_Callsign.GetText();
+    const char *name = callsign.c_str();
 
     xmlFile << "<" << name << "linked peers>\n";
     if (!WriteXmlRows<CXmlPeer>(xmlFile, m_Peers,

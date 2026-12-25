@@ -237,10 +237,10 @@ CDvHeaderPacket::operator const char *() const
 
     std::sprintf(sz, "%02X %02X %02X\n%s\n%s\n%s\n%s",
         m_uiFlag1, m_uiFlag2, m_uiFlag3,
-        (const char *)m_csUR,
-        (const char *)m_csRPT1,
-        (const char *)m_csRPT2,
-        (const char *)m_csMY);
+        m_csUR.GetText().c_str(),
+        m_csRPT1.GetText().c_str(),
+        m_csRPT2.GetText().c_str(),
+        m_csMY.GetText().c_str());
         
     return m_sz;
 }

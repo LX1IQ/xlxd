@@ -826,7 +826,7 @@ CDvLastFramePacket *CXlxProtocol::IsValidDvLastFramePacket(const CBuffer &Buffer
 
 void CXlxProtocol::EncodeKeepAlivePacket(CBuffer *Buffer)
 {
-    Buffer->Set(GetReflectorCallsign());
+    Buffer->Set(GetReflectorCallsign().GetText().c_str());
 }
 
 void CXlxProtocol::EncodeConnectPacket(CBuffer *Buffer, const char *Modules)

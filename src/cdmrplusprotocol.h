@@ -27,6 +27,8 @@
 #ifndef cdmrplusprotocol_h
 #define cdmrplusprotocol_h
 
+#include <list>
+#include <memory>
 #include <vector>
 #include <mutex>
 #include "ctimepoint.h"
@@ -41,6 +43,21 @@
 // DMR Plus Module ID
 #define DMRPLUS_MODULE_ID       'B'
 
+// Packets kept while the previous stream of the same station drains (3 seconds)
+#define DMRPLUS_MAX_HELD_PACKETS                50
+
+// Longest wait for another thread to close an ended stream, in seconds. The
+// stream timeout and the drain limit of the reflector end earlier.
+#define DMRPLUS_ENDED_STREAM_TIMEOUT            5.0
+
+// Largest step from one packet to the next voice packet or ending. Two lost
+// packets in a row are allowed. A larger step may belong to a late packet of an
+// earlier transmission.
+#define DMRPLUS_MAX_SEQUENCE_STEP               3
+
+// A station silent for longer, in seconds, is forgotten
+#define DMRPLUS_SEQUENCE_TIMEOUT                5.0
+
 // Client cache refresh interval in seconds
 #define DMRPLUS_CLIENT_CACHE_REFRESH_INTERVAL   1.0
 
@@ -50,7 +67,7 @@
 class CDmrplusStreamCacheItem
 {
 public:
-    CDmrplusStreamCacheItem()     { m_uiSeqId = 0x77; m_uiOutboundStreamId = 0; m_Owner = None; }
+    CDmrplusStreamCacheItem()     { m_uiSeqId = 0x77; m_uiOutboundStreamId = 0; m_Owner = None; m_uiWaiting = 0; m_bEnded = true; }
     ~CDmrplusStreamCacheItem()    {}
 
     CDvHeaderPacket m_dvHeader;
@@ -61,6 +78,8 @@ public:
     uint16  m_uiOutboundStreamId;
     CIp     m_OwnerIp;
     enum Owner : uint8 { None, SenderOnly, Live, Collision } m_Owner;
+    uint8   m_uiWaiting;        // voice frames cached for the next packet (0..2)
+    bool    m_bEnded;           // no ending is due: none opened, or already sent
 };
 
 class CDmrplusClientCacheItem
@@ -73,6 +92,38 @@ public:
     CTimePoint          m_LastRefresh;
     std::mutex          m_Mutex;
     bool                m_bInitialized;
+};
+
+// One received packet of the next transmission: a header or three voice frames.
+struct CDmrplusHeldPacket
+{
+    std::unique_ptr<CDvHeaderPacket>    m_Header;
+    std::unique_ptr<CDvFramePacket>     m_Frames[3];
+    char                                m_Module;
+};
+
+// An inbound stream whose ending has been received. It is closed when its
+// last frame comes back from the router, that is after the transcoder.
+struct CDmrplusEndedStream
+{
+    CStreamReservation  m_Stream;
+    uint16              m_uiStreamId;
+    CIp                 m_Ip;
+    char                m_Module;
+    bool                m_bDrained;
+    CTimePoint          m_EndedTime;
+    std::vector<CDmrplusHeldPacket> m_Held;    // starts with a header
+};
+
+// Number of the last packet in the present transmission of a station. All its
+// transmissions have the same stream ID. Only this number shows whether an
+// ending belongs to the present one.
+struct CDmrplusSequence
+{
+    CIp                 m_Ip;
+    uint8               m_uiSeqId;
+    bool                m_bReported;    // no more messages until the next header
+    CTimePoint          m_LastTime;
 };
 
 class CDmrplusProtocol : public CProtocol
@@ -97,25 +148,37 @@ protected:
     // client cache helpers
     void RefreshClientCache(int iModId);
     void SendToModuleClients(int iModId, const CBuffer &buffer, uint16 streamId);
+    void InvalidateClientCache(char module);
 
     // keepalive helpers
     void HandleKeepalives(void);
     
     // stream helpers
     bool OnDvHeaderPacketIn(CDvHeaderPacket *, const CIp &);
+    void OnDvFramePacketsIn(CDvFramePacket **, char, const CIp &);
+    void OnDvEndingIn(CDvFramePacket *, const CIp &);
+    void CloseDrainedStreams(void);
+    CDmrplusEndedStream *FindEndedStream(uint16, const CIp &);
+    bool HasFinalVoice(const CDvFramePacket &) const;
+
+    // inbound sequence helpers
+    void StartSequence(const CIp &, uint8);
+    bool FollowSequence(const CIp &, uint8, bool);
+    bool KeepEndingVoice(CDvFramePacket **) const;
     
     // packet decoding helpers
     bool IsValidConnectPacket(const CBuffer &, CCallsign *, char *, const CIp &);
     bool IsValidDisconnectPacket(const CBuffer &, CCallsign *, char *);
     bool IsValidDvHeaderPacket(const CIp &, const CBuffer &, CDvHeaderPacket **);
-    bool IsValidDvFramePacket(const CIp &, const CBuffer &, CDvFramePacket **);
+    bool IsValidDvFramePacket(const CIp &, const CBuffer &, CDvFramePacket **, char *);
+    bool IsUnlinkRequest(const CBuffer &) const;
     
     // packet encoding helpers
     void EncodeConnectAckPacket(CBuffer *);
     void EncodeConnectNackPacket(CBuffer *);
     bool EncodeDvHeaderPacket(const CDvHeaderPacket &, CBuffer *) const;
     void EncodeDvPacket(const CDvHeaderPacket &, const CDvFramePacket &, const CDvFramePacket &, const CDvFramePacket &, uint8, CBuffer *) const;
-    void EncodeDvLastPacket(const CDvHeaderPacket &, const CDvFramePacket &, const CDvFramePacket &, const CDvFramePacket &, uint8, CBuffer *) const;
+    void EncodeDvLastPacket(const CDvHeaderPacket &, uint8, CBuffer *) const;
     void SwapEndianess(uint8 *, int) const;
     
     // dmr SeqId helper
@@ -137,6 +200,12 @@ protected:
 protected:
     // for keep alive
     CTimePoint          m_LastKeepaliveTime;
+
+    // inbound streams waiting to drain (one per stream at most)
+    std::list<CDmrplusEndedStream> m_EndedStreams;
+
+    // packet numbers of the stations that transmit (one per endpoint at most)
+    std::vector<CDmrplusSequence> m_Sequences;
     
     // for queue header caches
     std::array<CDmrplusStreamCacheItem, NB_OF_MODULES>    m_StreamsCache;

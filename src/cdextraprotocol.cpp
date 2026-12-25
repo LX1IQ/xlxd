@@ -200,7 +200,7 @@ void CDextraProtocol::RxTask(void)
                 {
                     // Build and send ack immediately
                     CBuffer ackBuf;
-                    ackBuf.Set((uint8 *)(const char *)Callsign, CALLSIGN_LEN);
+                    ackBuf.Set((uint8 *)Callsign.GetText().c_str(), CALLSIGN_LEN);
                     ackBuf.Append((uint8)Callsign.GetModule());
                     ackBuf.Append((uint8)ToLinkModule);
                     ackBuf.Append((uint8)0);
@@ -473,7 +473,7 @@ void CDextraProtocol::HandlePendingAcks(void)
         if ( ack.m_bAccepted )
         {
             // build ack packet (needs original buffer format for EncodeConnectAckPacket)
-            buffer.Set((uint8 *)(const char *)ack.m_Callsign, CALLSIGN_LEN);
+            buffer.Set((uint8 *)ack.m_Callsign.GetText().c_str(), CALLSIGN_LEN);
             buffer.Append((uint8)ack.m_Callsign.GetModule());
             buffer.Append((uint8)ack.m_ToLinkModule);
             buffer.Append((uint8)0);
@@ -524,7 +524,7 @@ void CDextraProtocol::HandlePendingAcks(void)
         else
         {
             // build nack packet
-            buffer.Set((uint8 *)(const char *)ack.m_Callsign, CALLSIGN_LEN);
+            buffer.Set((uint8 *)ack.m_Callsign.GetText().c_str(), CALLSIGN_LEN);
             buffer.Append((uint8)ack.m_Callsign.GetModule());
             buffer.Append((uint8)ack.m_ToLinkModule);
             buffer.Append((uint8)0);
@@ -1047,7 +1047,7 @@ CDvLastFramePacket *CDextraProtocol::IsValidDvLastFramePacket(const CBuffer &Buf
 
 void CDextraProtocol::EncodeKeepAlivePacket(CBuffer *Buffer)
 {
-   Buffer->Set(GetReflectorCallsign());
+   Buffer->Set(GetReflectorCallsign().GetText().c_str());
 }
 
 void CDextraProtocol::EncodeConnectAckPacket(CBuffer *Buffer, int ProtRev)
@@ -1059,7 +1059,7 @@ void CDextraProtocol::EncodeConnectAckPacket(CBuffer *Buffer, int ProtRev)
         uint8 rm = (Buffer->data())[8];
         uint8 lm = (Buffer->data())[9];
         Buffer->clear();
-        Buffer->Set((uint8 *)(const char *)GetReflectorCallsign(), CALLSIGN_LEN);
+        Buffer->Set((uint8 *)GetReflectorCallsign().GetText().c_str(), CALLSIGN_LEN);
         Buffer->Append(lm);
         Buffer->Append(rm);
         Buffer->Append((uint8)0);
@@ -1369,7 +1369,8 @@ void CDextraProtocol::HandleDextraPeerConnectionStates(void)
 bool CDextraProtocol::IsXrfPeerCallsign(const CCallsign &callsign) const
 {
     // Check if callsign starts with "XRF" followed by a digit
-    const char *cs = (const char *)callsign;
+    const CCallsignText text = callsign.GetText();
+    const char *cs = text.c_str();
     return (::strncmp(cs, "XRF", 3) == 0) && (cs[3] >= '0') && (cs[3] <= '9');
 }
 
@@ -1383,7 +1384,7 @@ void CDextraProtocol::EncodeConnectPacket(CBuffer *Buffer, const CCallsign &call
     CCallsign xrfCallsign(callsign);
     xrfCallsign.PatchCallsign(0, (const uint8 *)"XRF", 3);
 
-    Buffer->Set((uint8 *)(const char *)xrfCallsign, CALLSIGN_LEN);
+    Buffer->Set((uint8 *)xrfCallsign.GetText().c_str(), CALLSIGN_LEN);
     Buffer->Append((uint8)localModule);     // Our module (client side) - byte[8]
     Buffer->Append((uint8)remoteModule);    // Remote module we want to link to - byte[9]
     Buffer->Append((uint8)0);               // Revision 0 (standard), will be detected as rev 2 due to XRF prefix

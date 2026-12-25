@@ -130,8 +130,10 @@ protected:
     // CProtocol::CheckStreamsTimeout does NOT clean m_SourceStates on
     // stream timeout — only an explicit trailer drops the mapping. See
     // cysfprotocol.h for the full discussion (same caveat applies).
-    uint32 AllocateNewStreamIdForSource(const CIp &);
+    uint32 AllocateNewStreamIdForSource(const CIp &, uint16_t, uint16_t);
     uint32 LookupStreamIdForSource(const CIp &) const;
+    bool   GetActiveSourceId(const CIp &, uint16_t *) const;
+    bool   IsRepeatedHeader(const CIp &, uint16_t, uint16_t);
     void   ReleaseStreamIdForSource(const CIp &);
     uint32 IpToStreamId(const CIp &) const;
 
@@ -148,6 +150,10 @@ protected:
     // CProtocol::AllocateGlobalStreamIdNonce.
     mutable std::mutex                m_SourceStatesMutex;
     std::map<uint64_t, uint32>        m_SourceStates;
+
+    // the header that started each mapping, same keys
+    struct SourceHeader { uint16_t srcId; uint16_t dstId; };
+    std::map<uint64_t, SourceHeader>  m_SourceHeaders;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////

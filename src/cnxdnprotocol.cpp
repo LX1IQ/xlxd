@@ -146,9 +146,9 @@ void CNxdnProtocol::RxTask(void)
                     // comments in cnxdnprotocol.h for why deterministic
                     // IpToStreamId() collides on rapid re-keys.
                     uint32 uiStreamId;
-                    if ( uiFlags & NXDN_FLAG_HEADER )
+                    if ( (uiFlags & NXDN_FLAG_HEADER) && !IsRepeatedHeader(Ip, uiSrcId, uiDstId) )
                     {
-                        uiStreamId = AllocateNewStreamIdForSource(Ip);
+                        uiStreamId = AllocateNewStreamIdForSource(Ip, uiSrcId, uiDstId);
                     }
                     else
                     {
@@ -198,26 +198,32 @@ void CNxdnProtocol::RxTask(void)
                     else if ( uiFlags & NXDN_FLAG_TRAILER )
                     {
                         // end of transmission
-                        // find the stream
-                        CStreamReservation stream = GetStream(uiStreamId);
-                        if ( stream )
+                        // NXDN radios commonly repeat the trailer. The first one
+                        // releases the mapping below, so only a trailer that ends
+                        // an active mapping may touch a stream or a waiting entry.
+                        uint16_t uiHeaderSrcId;
+                        if ( GetActiveSourceId(Ip, &uiHeaderSrcId) )
                         {
-                            // create last frame packet with empty AMBE data
-                            // Defer the OnDvLastFramePacketIn call until after peers lock is released
-                            uint8 uiAmbe[AMBE_SIZE];
-                            ::memset(uiAmbe, 0x00, sizeof(uiAmbe));
-                            deferredLastFrame = new CDvLastFramePacket(uiAmbe, uiStreamId, (uint8)0, (uint8)0, (uint8)0);
-                            deferredLastFrame->SetDeferredReservation(stream);
+                            // Without a stream of our own the station may be waiting
+                            // for late entry or already be promoted. That ending is
+                            // passed on unbound, but only if it names the NXDN ID that
+                            // started the transmission. A late trailer of another
+                            // station behind the same peer must not end its successor.
+                            CStreamReservation stream = GetStream(uiStreamId);
+                            if ( stream || (uiHeaderSrcId == uiSrcId) )
+                            {
+                                // create last frame packet with empty AMBE data
+                                // Defer the OnDvLastFramePacketIn call until after peers lock is released
+                                uint8 uiAmbe[AMBE_SIZE];
+                                ::memset(uiAmbe, 0x00, sizeof(uiAmbe));
+                                deferredLastFrame = new CDvLastFramePacket(uiAmbe, uiStreamId, (uint8)0, (uint8)0, (uint8)0);
+                                deferredLastFrame->SetDeferredReservation(stream);
+
+                                // Drop the IP→sid mapping — the next header from
+                                // this source allocates fresh.
+                                ReleaseStreamIdForSource(Ip);
+                            }
                         }
-                        // Drop the IP→sid mapping unconditionally — the next
-                        // header from this source allocates fresh. NXDN radios
-                        // commonly emit the trailer flag on multiple frames at
-                        // end-of-transmission for redundancy; first call here
-                        // releases, subsequent trailers fall back to the
-                        // deterministic IpToStreamId() which won't match any
-                        // open stream and so are dropped harmlessly in
-                        // CProtocol::OnDvLastFramePacketIn.
-                        ReleaseStreamIdForSource(Ip);
                     }
                     else
                     {
@@ -271,7 +277,23 @@ void CNxdnProtocol::RxTask(void)
                 // which tries to acquire peers lock again (mutex is not recursive)
                 if ( deferredLastFrame != NULL )
                 {
-                    OnDvLastFramePacketIn(deferredLastFrame, &Ip);
+                    if ( deferredLastFrame->GetDeferredReservation() )
+                    {
+                        OnDvLastFramePacketIn(deferredLastFrame, &Ip);
+                    }
+                    else
+                    {
+                        // Cancel our waiting entry, or close the stream it was
+                        // promoted to. Match protocol and endpoint as well: another
+                        // station may wait with the same stream-id by chance.
+                        std::unique_ptr<CPacket> last(deferredLastFrame);
+                        CStreamReservation promoted = g_Reflector.GetPromotedStream(
+                            (uint16)last->GetStreamId(), true, PROTOCOL_NXDN, &Ip);
+                        if ( promoted )
+                        {
+                            g_Reflector.CloseStream(promoted, false, std::move(last));
+                        }
+                    }
                 }
             }
         }
@@ -1182,11 +1204,12 @@ static inline uint64_t NxdnSourceKey(const CIp &ip)
 // across protocols to avoid inter-protocol sid collisions). The
 // per-protocol collision-against-m_SourceStates check is kept as
 // defence-in-depth for the rare wrap-around case.
-uint32 CNxdnProtocol::AllocateNewStreamIdForSource(const CIp &ip)
+uint32 CNxdnProtocol::AllocateNewStreamIdForSource(const CIp &ip, uint16_t srcId, uint16_t dstId)
 {
     std::lock_guard<std::mutex> lock(m_SourceStatesMutex);
 
     const uint64_t key = NxdnSourceKey(ip);
+    m_SourceHeaders[key] = { srcId, dstId };
 
     for (int attempts = 0; attempts < 65535; attempts++)
     {
@@ -1229,10 +1252,63 @@ uint32 CNxdnProtocol::LookupStreamIdForSource(const CIp &ip) const
     return IpToStreamId(ip);
 }
 
+// Get the NXDN ID whose header started the active mapping of this source.
+// False: no transmission is active, so a trailer is a repeat or a stray.
+bool CNxdnProtocol::GetActiveSourceId(const CIp &ip, uint16_t *srcId) const
+{
+    std::lock_guard<std::mutex> lock(m_SourceStatesMutex);
+    auto it = m_SourceHeaders.find(NxdnSourceKey(ip));
+    if (it == m_SourceHeaders.end())
+    {
+        return false;
+    }
+    *srcId = it->second.srcId;
+    return true;
+}
+
+// Test whether a header continues the active transmission: same endpoint, source
+// and destination, also after audio. MMDVMHost sends another header when the
+// signal returns after a dropout, and ignores one during a network call. The
+// transmission must still be open, waiting or promoted. The mapping alone
+// proves nothing, because it survives a timeout and a refused start.
+bool CNxdnProtocol::IsRepeatedHeader(const CIp &ip, uint16_t srcId, uint16_t dstId)
+{
+    uint16 sid;
+    {
+        std::lock_guard<std::mutex> lock(m_SourceStatesMutex);
+        auto it = m_SourceHeaders.find(NxdnSourceKey(ip));
+        if (it == m_SourceHeaders.end() ||
+            it->second.srcId != srcId || it->second.dstId != dstId)
+        {
+            return false;
+        }
+        sid = (uint16)m_SourceStates[it->first];
+    }
+
+    CStreamReservation stream = GetStream(sid, &ip);
+    if ( !stream )
+    {
+        stream = g_Reflector.GetPromotedStream(sid, false, PROTOCOL_NXDN, &ip);
+    }
+    if ( stream )
+    {
+        // The router closes expired streams on its own thread. Refresh first,
+        // so that this one cannot expire before the audio that follows. If it
+        // is already closing, the header starts a new transmission.
+        stream->Tickle(stream);
+        stream->Lock();
+        const bool active = stream->AcceptsLocked(stream);
+        stream->Unlock();
+        return active;
+    }
+    return g_Reflector.HasPendingEntry(sid, PROTOCOL_NXDN, &ip);
+}
+
 // Drop the IP→sid mapping after the trailer is processed. The next
 // header from this source will allocate a fresh sid.
 void CNxdnProtocol::ReleaseStreamIdForSource(const CIp &ip)
 {
     std::lock_guard<std::mutex> lock(m_SourceStatesMutex);
     m_SourceStates.erase(NxdnSourceKey(ip));
+    m_SourceHeaders.erase(NxdnSourceKey(ip));
 }
