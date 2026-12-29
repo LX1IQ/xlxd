@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 08/10/2019.
 //  Copyright © 2019 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -103,9 +106,6 @@ bool CYsfNodeDirFile::RefreshContent(const CBuffer &buffer)
 {
     bool ok = false;
     
-    // clear directory
-    clear();
-    
     // scan buffer    
     if ( buffer.size() > 0 )
     {
@@ -121,18 +121,22 @@ bool CYsfNodeDirFile::RefreshContent(const CBuffer &buffer)
             char *callsign;
             char *txfreq;
             char *rxfreq;
-            if ( ((callsign = ::strtok(ptr1, ";")) != NULL) )
+            char *next = NULL;
+            if ( ((callsign = ::strtok_r(ptr1, ";", &next)) != NULL) )
             {
-                if ( ((txfreq = ::strtok(NULL, ";")) != NULL) )
+                if ( ((txfreq = ::strtok_r(NULL, ";", &next)) != NULL) )
                 {
-                    if ( ((rxfreq = ::strtok(NULL, ";")) != NULL) )
+                    if ( ((rxfreq = ::strtok_r(NULL, ";", &next)) != NULL) )
                     {
-                        // new entry
-                        CCallsign cs(callsign);
+                        // new entry. Its DMR ID is not used and stays 0: a lookup for each
+                        // row would keep the voice threads waiting for the DMR list
+                        CCallsign cs;
+                        cs.SetCallsign(callsign, false);
                         CYsfNode node(cs, atoi(txfreq), atoi(rxfreq));
                         if ( cs.IsValid() && node.IsValid() )
                         {
-                            insert(std::pair<CCallsign, CYsfNode>(cs, node));
+                            ok = true;
+                            m_NewNodes.insert(std::pair<CCallsign, CYsfNode>(cs, node));
                         }
                     }
                 }
@@ -140,14 +144,11 @@ bool CYsfNodeDirFile::RefreshContent(const CBuffer &buffer)
             // next line
             ptr1 = ptr2+1;
         }
-        
-        // done
-        ok = true;
     }
 
     
     // report
-    std::cout << "Read " << size() << " YSF nodes from file " << g_Config.GetPath("YSFNODEDB_PATH") << std::endl;
+    std::cout << "Read " << m_NewNodes.size() << " YSF nodes from file " << g_Config.GetPath("YSFNODEDB_PATH") << std::endl;
     
     // done
     return ok;

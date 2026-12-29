@@ -49,7 +49,7 @@
 #define VERSION_MAJOR                   2
 #define VERSION_MINOR                   7
 #define VERSION_REVISION                3
-#define VERSION_SUFFIX                  "-beta.1"
+#define VERSION_SUFFIX                  "-rc.1"
 
 // Keep wire versions numeric and derive both text forms at compile time.
 #define XLXD_STRINGIFY_IMPL(x) #x
@@ -229,20 +229,26 @@
 #define TRANSCODER_PACKET_SIZE_MULTI    20                                  // codec1(1)+pid(1)+ambe(9)+codec2(1)+codec2(8)
 #define TRANSCODER_PACKET_SIZE_C2IN     21                                  // codec1(1)+pid(1)+ambe(9)+codec2(1)+ambe(9) - Codec2 input
 
+// DMRid, Wires-X node and NXDN ID databases -------------------
+#define DIRECTORY_CACHE_SUFFIX          ".downloaded"                       // copy of the last download: name of the local file with this suffix
+
 // DMRid database -----------------------------------------------
 #define DMRIDDB_USE_RLX_SERVER          1                                   // 1 = use http, 0 = use local file
 #define DMRIDDB_PATH                    "/xlxd/dmrid.dat"                   // [ini] local file path
 #define DMRIDDB_REFRESH_RATE            180                                 // in minutes
+#define DMRIDDB_START_DELAY             3                                   // in seconds, first download after the start
 
 // Wires-X node database ----------------------------------------
 #define YSFNODEDB_USE_RLX_SERVER        1                                   // 1 = use http, 0 = use local file
 #define YSFNODEDB_PATH                  "/xlxd/ysfnode.dat"                 // [ini] local file path
 #define YSFNODEDB_REFRESH_RATE          180                                 // in minutes
+#define YSFNODEDB_START_DELAY           6                                   // in seconds, first download after the start
 
 // NXDN ID database ---------------------------------------------
 #define NXDNIDDB_USE_RLX_SERVER         1                                   // 1 = use http, 0 = use local file
 #define NXDNIDDB_PATH                   "/xlxd/nxdn.csv"                    // [ini] local file path
 #define NXDNIDDB_REFRESH_RATE           720                                 // in minutes (12 hours)
+#define NXDNIDDB_START_DELAY            9                                   // in seconds, first download after the start
 
 // xml & json reporting -----------------------------------------
 #define LASTHEARD_USERS_MAX_SIZE        100

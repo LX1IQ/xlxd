@@ -27,6 +27,7 @@
 #include "main.h"
 #include "cconfig.h"
 #include <string.h>
+#include <sstream>
 #include "ccrc.h"
 #include "cysfpayload.h"
 #include "cysfclient.h"
@@ -1601,22 +1602,23 @@ bool CYsfProtocol::IsValidwirexPacket(const CBuffer &Buffer, const CIp &Ip, CYSF
                             }
                             char fromCs[CALLSIGN_LEN + 1];
                             Callsign->GetCallsignString(fromCs);
+                            // own number format, all threads share the one of std::cout
+                            std::ostringstream code;
+                            code << std::hex << std::uppercase << std::setfill('0')
+                                 << std::setw(2) << (int)command[1] << " "
+                                 << std::setw(2) << (int)command[2] << " "
+                                 << std::setw(2) << (int)command[3];
                             std::cout << "Wires-X command from " << fromCs
                                       << " @ " << Ip
-                                      << " (" << origin << ") — code "
-                                      << std::hex << std::uppercase << std::setfill('0')
-                                      << std::setw(2) << (int)command[1] << " "
-                                      << std::setw(2) << (int)command[2] << " "
-                                      << std::setw(2) << (int)command[3]
-                                      << std::dec << std::nouppercase << std::setfill(' ');
+                                      << " (" << origin << ") — code " << code.str();
                             if ( endMarkerPos >= 6U )
                             {
                                 // Long form — unknown sub-code bytes.
-                                std::cout << " sub "
-                                          << std::hex << std::uppercase << std::setfill('0')
-                                          << std::setw(2) << (int)command[5] << " "
-                                          << std::setw(2) << (int)command[6]
-                                          << std::dec << std::nouppercase << std::setfill(' ');
+                                std::ostringstream sub;
+                                sub << std::hex << std::uppercase << std::setfill('0')
+                                    << std::setw(2) << (int)command[5] << " "
+                                    << std::setw(2) << (int)command[6];
+                                std::cout << " sub " << sub.str();
                             }
                             else
                             {
@@ -1722,14 +1724,15 @@ bool CYsfProtocol::IsValidwirexPacket(const CBuffer &Buffer, const CIp &Ip, CYSF
                         }
                         char fromCs[CALLSIGN_LEN + 1];
                         Callsign->GetCallsignString(fromCs);
+                        // own number format, all threads share the one of std::cout
+                        std::ostringstream code;
+                        code << std::hex << std::uppercase << std::setfill('0')
+                             << std::setw(2) << (int)command[1] << " "
+                             << std::setw(2) << (int)command[2] << " "
+                             << std::setw(2) << (int)command[3];
                         std::cout << "Wires-X command from " << fromCs
                                   << " @ " << Ip
-                                  << " (" << origin << ") — code "
-                                  << std::hex << std::uppercase << std::setfill('0')
-                                  << std::setw(2) << (int)command[1] << " "
-                                  << std::setw(2) << (int)command[2] << " "
-                                  << std::setw(2) << (int)command[3]
-                                  << std::dec << std::nouppercase << std::setfill(' ')
+                                  << " (" << origin << ") — code " << code.str()
                                   << " (" << cmdTag << ", Dropped)"
                                   << std::endl;
                         *Cmd = WIRESX_CMD_UNKNOWN;

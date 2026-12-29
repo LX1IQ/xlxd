@@ -28,6 +28,7 @@
 #include "cconfig.h"
 #include <string.h>
 #include <random>
+#include <sstream>
 #include "cdmrmmdvmclient.h"
 #include "cdmrmmdvmprotocol.h"
 #include "creflector.h"
@@ -317,15 +318,16 @@ void CDmrmmdvmProtocol::Task(void)
             else if ( Buffer.size() > 0 )
             {
                 // Unknown packet - show first few bytes as hex
-                std::cout << " hex=[";
+                // own number format, all threads share the one of std::cout
+                std::ostringstream dump;
+                dump << std::hex << std::setfill('0');
                 int showBytes = MIN((int)Buffer.size(), 8);
                 for ( int i = 0; i < showBytes; i++ )
                 {
-                    std::cout << std::hex << std::setfill('0') << std::setw(2)
-                              << (int)(uint8_t)Buffer.data()[i];
-                    if ( i < showBytes - 1 ) std::cout << " ";
+                    dump << std::setw(2) << (int)(uint8_t)Buffer.data()[i];
+                    if ( i < showBytes - 1 ) dump << " ";
                 }
-                std::cout << std::dec << "]";
+                std::cout << " hex=[" << dump.str() << "]";
             }
             std::cout << std::endl;
         }

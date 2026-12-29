@@ -82,11 +82,22 @@ protected:
 
     // reload helpers
     bool Reload(void);
+    bool LoadCache(void);
+    void Replace(bool);
+    void ReadLocalFile(void);
+    std::string GetCachePath(void) const;
+    virtual const char *GetLocalPath(void) const     { return NULL; }    // only in download mode: local file with own entries
     virtual bool NeedReload(void)                    { return false; }
     //bool IsValidDmrid(const char *);
     
 
 protected:
+    // content being read. Only the thread that runs Reload() uses it, so it needs no lock
+    std::map <CCallsign, CYsfNode, CYsfNodeDirCallsignCompare> m_NewNodes;
+    std::string m_LastSource;
+    bool m_bLocalFile = false;      // the local file is being read, in download mode
+    bool m_bHasList = false;        // the content in use comes from a complete list, not only from the local file
+
     // Lock()
      std::mutex          m_Mutex;
             

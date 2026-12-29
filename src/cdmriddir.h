@@ -29,6 +29,7 @@
 #define cdmriddir_h
 
 #include "cstopwait.h"
+#include <set>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -79,6 +80,11 @@ protected:
 
     // reload helpers
     bool Reload(void);
+    bool LoadCache(void);
+    void Replace(bool);
+    void ReadLocalFile(void);
+    std::string GetCachePath(void) const;
+    virtual const char *GetLocalPath(void) const     { return NULL; }    // only in download mode: local file with own entries
     virtual bool NeedReload(void)                    { return false; }
     bool IsValidDmrid(const char *);
     
@@ -86,6 +92,13 @@ protected:
 	// data
     std::map <uint32, CCallsign> m_CallsignMap;
     std::map <CCallsign, uint32, CDmridDirCallsignCompare> m_DmridMap;
+
+    // content being read. Only the thread that runs Reload() uses it, so it needs no lock
+    std::map <uint32, CCallsign> m_NewCallsignMap;
+    std::map <CCallsign, uint32, CDmridDirCallsignCompare> m_NewDmridMap;
+    std::set<uint32> m_LocalIds;    // IDs of the local file, in download mode
+    std::string m_LastSource;
+    bool m_bHasList = false;        // the content in use comes from a complete list, not only from the local file
     
     // Lock()
     std::mutex          m_Mutex;

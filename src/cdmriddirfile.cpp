@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 29/12/2017.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -104,10 +107,6 @@ bool CDmridDirFile::RefreshContent(const CBuffer &buffer)
 {
     bool ok = false;
     
-    // clear directory
-    m_CallsignMap.clear();
-    m_DmridMap.clear();
-    
     // scan buffer
     if ( buffer.size() > 0 )
     {
@@ -122,30 +121,29 @@ bool CDmridDirFile::RefreshContent(const CBuffer &buffer)
             // get items
             char *dmrid;
             char *callsign;
-            if ( ((dmrid = ::strtok(ptr1, ";")) != NULL) && IsValidDmrid(dmrid) )
+            char *next = NULL;
+            if ( ((dmrid = ::strtok_r(ptr1, ";", &next)) != NULL) && IsValidDmrid(dmrid) )
             {
-                if ( ((callsign = ::strtok(NULL, ";")) != NULL) )
+                if ( ((callsign = ::strtok_r(NULL, ";", &next)) != NULL) )
                 {
                     // new entry
                     uint32 ui = atoi(dmrid);
                     CCallsign cs(callsign, ui);
                     if ( cs.IsValid() )
                     {
-                        m_CallsignMap.insert(std::pair<uint32,CCallsign>(ui, cs));
-                        m_DmridMap.insert(std::pair<CCallsign,uint32>(cs,ui));
+                        ok = true;
+                        m_NewCallsignMap.insert(std::pair<uint32,CCallsign>(ui, cs));
+                        m_NewDmridMap.insert(std::pair<CCallsign,uint32>(cs,ui));
                     }
                 }
             }
             // next line
             ptr1 = ptr2+1;
         }
-        
-        // done
-        ok = true;
     }
     
     // report
-    std::cout << "Read " << m_DmridMap.size() << " DMR ids from file " << g_Config.GetPath("DMRIDDB_PATH") << std::endl;
+    std::cout << "Read " << m_NewDmridMap.size() << " DMR ids from file " << g_Config.GetPath("DMRIDDB_PATH") << std::endl;
     
     // done
     return ok;

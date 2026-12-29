@@ -5,6 +5,9 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 08/10/2019.
 //  Copyright © 2019 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -46,7 +49,7 @@ public:
 protected:
     // reload helpers
     bool NeedReload(void)  { return true; }
-    bool HttpGet(const char *, const char *, int, CBuffer *);
+    const char *GetLocalPath(void) const;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////

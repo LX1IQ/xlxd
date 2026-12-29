@@ -40,9 +40,11 @@ journalctl -u xlxd -f
 The unit restarts XLXd if it crashes, but not if it exits with an error, for
 example a missing or broken `xlxd.ini`. Check the log if it won't start.
 
-XLXd downloads its ID lists before it reports that it is ready. With very slow
-servers this can take longer than the 90 seconds that systemd allows by default.
-The unit therefore sets `TimeoutStartSec=360`. A unit that is already installed
+Up to 2.7.3-beta.1, XLXd downloaded its ID lists before it reported that it was
+ready. With very slow servers this could take longer than the 90 seconds that
+systemd allows by default. The unit therefore sets `TimeoutStartSec=360`. Since
+2.7.3-rc.1 the start does not wait for the servers any more, and the longer
+limit does no harm. A unit that is already installed
 keeps its old limit. "Start Limit under systemd" in the main `README.md` shows
 how to check and set it.
 

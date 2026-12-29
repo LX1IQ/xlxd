@@ -36,6 +36,8 @@
 #include "cpeercallsignlist.h"
 #include "cnxdniddirfile.h"
 #include "cnxdniddirhttp.h"
+#include "cdmriddirfile.h"
+#include "cdmriddirhttp.h"
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // peer lookup helper
@@ -160,12 +162,14 @@ void CNxdnProtocol::RxTask(void)
                         // this is a header frame - start new stream
                         // Look up callsign from NXDN ID database
                         CCallsign csMY;
+                        bool isListed = false;
                         g_NxdnIdDir.Lock();
                         {
                             const CCallsign *foundCs = g_NxdnIdDir.FindCallsign(uiSrcId);
                             if ( foundCs != NULL )
                             {
                                 csMY = *foundCs;
+                                isListed = true;
                             }
                             else
                             {
@@ -176,6 +180,18 @@ void CNxdnProtocol::RxTask(void)
                             }
                         }
                         g_NxdnIdDir.Unlock();
+                        if ( isListed )
+                        {
+                            // The NXDN list has no DMR IDs, so look up the current one here.
+                            // Only for a header, and never with the NXDN list still locked.
+                            uint32 dmrid;
+                            g_DmridDir.Lock();
+                            {
+                                dmrid = g_DmridDir.FindDmrid(csMY);
+                            }
+                            g_DmridDir.Unlock();
+                            csMY.SetDmrid(dmrid, false);
+                        }
                         // RPT1 uses the caller's own callsign with 'B' — matches
                         // the D-Star hotspot convention (DVAP/Pi-Star/MMDVM/openSPOT
                         // all stamp RPT1 as "<user> B"). This makes cross-mode

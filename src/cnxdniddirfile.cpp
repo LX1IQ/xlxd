@@ -4,6 +4,9 @@
 //
 //  Created for NXDN Reflector peering support
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -104,10 +107,6 @@ bool CNxdnIdDirFile::RefreshContent(const CBuffer &buffer)
     bool ok = false;
     bool firstLine = true;
 
-    // clear directory
-    m_CallsignMap.clear();
-    m_NxdnIdMap.clear();
-
     // scan buffer
     // CSV format: RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY
     if ( buffer.size() > 0 )
@@ -145,18 +144,24 @@ bool CNxdnIdDirFile::RefreshContent(const CBuffer &buffer)
             ::strncpy(linebuf, ptr1, sizeof(linebuf)-1);
             linebuf[sizeof(linebuf)-1] = '\0';
 
-            char *nxdnid_str = ::strtok(linebuf, ",");
-            char *callsign_str = ::strtok(NULL, ",");
+            char *next = NULL;
+            char *nxdnid_str = ::strtok_r(linebuf, ",", &next);
+            char *callsign_str = ::strtok_r(NULL, ",", &next);
 
             if ( nxdnid_str != NULL && callsign_str != NULL && IsValidNxdnId(nxdnid_str) )
             {
                 uint16_t nxdnid = (uint16_t)::atoi(nxdnid_str);
-                CCallsign cs(callsign_str);
+                // The DMR ID stays 0, CNxdnProtocol::RxTask looks it up when a call
+                // starts: a lookup for each row would keep the voice threads waiting
+                // for the DMR list
+                CCallsign cs;
+                cs.SetCallsign(callsign_str, false);
 
                 if ( cs.IsValid() && nxdnid > 0 )
                 {
-                    m_CallsignMap.insert(std::pair<uint16_t,CCallsign>(nxdnid, cs));
-                    m_NxdnIdMap.insert(std::pair<CCallsign,uint16_t>(cs, nxdnid));
+                    ok = true;
+                    m_NewCallsignMap.insert(std::pair<uint16_t,CCallsign>(nxdnid, cs));
+                    m_NewNxdnIdMap.insert(std::pair<CCallsign,uint16_t>(cs, nxdnid));
                 }
             }
 
@@ -165,13 +170,10 @@ bool CNxdnIdDirFile::RefreshContent(const CBuffer &buffer)
         }
 
         delete[] workbuf;
-
-        // done
-        ok = true;
     }
 
     // report
-    std::cout << "Read " << m_NxdnIdMap.size() << " NXDN ids from file " << g_Config.GetPath("NXDNIDDB_PATH") << std::endl;
+    std::cout << "Read " << m_NewNxdnIdMap.size() << " NXDN ids from file " << g_Config.GetPath("NXDNIDDB_PATH") << std::endl;
 
     // done
     return ok;

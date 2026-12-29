@@ -193,10 +193,10 @@ int main(int argc, const char * argv[])
 {
 #ifdef RUN_AS_DAEMON
     
-    // redirect cout, cerr and clog to syslog
-    syslogns::redirect cout_redir(std::cout);
-    syslogns::redirect cerr_redir(std::cerr);
-    syslogns::redirect clog_redir(std::clog);
+    // redirect cout, cerr and clog to syslog until the process ends
+    syslogns::redirect(std::cout);
+    syslogns::redirect(std::cerr);
+    syslogns::redirect(std::clog);
 #endif
 
     // check arguments, the callsign and IPs used to be arguments and are now in xlxd.ini

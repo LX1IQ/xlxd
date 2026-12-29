@@ -78,6 +78,11 @@ protected:
 
     // reload helpers
     bool Reload(void);
+    bool LoadCache(void);
+    void Replace(bool);
+    void ReadLocalFile(void);
+    std::string GetCachePath(void) const;
+    virtual const char *GetLocalPath(void) const     { return NULL; }    // only in download mode: local file with own entries
     virtual bool NeedReload(void)                    { return false; }
     bool IsValidNxdnId(const char *);
 
@@ -85,6 +90,12 @@ protected:
     // data
     std::map <uint16_t, CCallsign> m_CallsignMap;
     std::map <CCallsign, uint16_t, CNxdnIdDirCallsignCompare> m_NxdnIdMap;
+
+    // content being read. Only the thread that runs Reload() uses it, so it needs no lock
+    std::map <uint16_t, CCallsign> m_NewCallsignMap;
+    std::map <CCallsign, uint16_t, CNxdnIdDirCallsignCompare> m_NewNxdnIdMap;
+    std::string m_LastSource;
+    bool m_bHasList = false;        // the content in use comes from a complete list, not only from the local file
 
     // Lock()
     std::mutex          m_Mutex;

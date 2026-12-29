@@ -5,6 +5,8 @@
 //  Created by Jean-Luc Deltombe (LX3JL) on 31/10/2015.
 //  Copyright © 2015 Jean-Luc Deltombe (LX3JL). All rights reserved.
 //
+//  Copyright (c) 2026 Luc Engelmann (LX1IQ)
+//  Maintenance and further development of XLX.
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -33,6 +35,8 @@
 #include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <functional>
+#include <mutex>
 
 #include "main.h"
 #include "cip.h"
@@ -52,15 +56,15 @@
 //   SendVoice() → IP_TOS DSCP_VALUE<<2  (voice flow: voice frames, headers, EoT),
 //                 or 0 when DSCP_MARKING_ENABLE is 0 in xlxd.ini
 //
-// IP_TOS is a per-socket kernel attribute set via setsockopt. To avoid the
-// syscall on every packet, m_iCurrentTos caches the last value set; only a
-// class switch (voice→signalling or vice-versa) pays the syscall.
-//
-// Thread-safety assumption: each CUdpSocket is accessed from a single thread
-// (the owning protocol's Task thread). m_iCurrentTos is a plain int, safe
-// under single-writer access only. A future RX/TX thread split that puts
-// voice and signalling sends on different threads MUST add synchronisation
-// here (std::atomic<int>, or a mutex, or a per-thread cached TOS).
+// One thread sends voice on a socket while another one sends signalling, so
+// the marking must belong to the packet and not to the socket. Two methods:
+//   per packet  each voice packet carries its own marking (IP_TOS control
+//               message). The socket itself always stays unmarked.
+//   per socket  for systems without the first method. Marking the socket,
+//               sending and removing the marking are one step under a lock,
+//               and every other packet of the socket uses the same lock.
+// The first Open() checks which one works, before any protocol thread sends.
+// The result never changes afterwards.
 
 class CUdpSocket
 {
@@ -89,38 +93,36 @@ public:
     // write - voice packets with DSCP marking
     int SendVoice(const CBuffer &, const CIp &);
     int SendVoice(const CBuffer &, const CIp &, uint16);
+
+    // write - one voice packet that may leave only while allowed() is true, for
+    // the Native Parrot. Whoever locks guard and makes allowed() false can be
+    // sure that nothing leaves afterwards. A failed packet is not repeated.
+    // Lock order: m_TosMutex, then guard. Nothing is locked inside guard.
+    int SendGuardedVoice(const CBuffer &, const CIp &, std::mutex &guard,
+                         const std::function<bool()> &allowed);
+
     static void LogDscpStatus(void);
 
 protected:
     // data
     int                 m_Socket;
     struct sockaddr_in  m_SocketAddr;
-    int                 m_iCurrentTos = 0;  // last IP_TOS set on m_Socket.
-                                            // Zero matches a fresh socket's
-                                            // kernel default so the first
-                                            // SetTosIfChanged(0) is a no-op.
-    bool                m_bTosValid = true; // whether m_iCurrentTos reflects
-                                            // the kernel's real state. Cleared
-                                            // on setsockopt failure so the
-                                            // next SetTosIfChanged call
-                                            // retries the syscall regardless
-                                            // of what `tos` it sees. Using a
-                                            // separate flag (instead of a
-                                            // negative sentinel in m_iCurrentTos)
-                                            // avoids assumptions about what
-                                            // integer values the kernel
-                                            // rejects for IP_TOS — e.g. Linux
-                                            // historically masks `int` to
-                                            // `u8`, so -1 becomes 0xFF, a
-                                            // legal TOS value that would
-                                            // silently succeed on retry.
+
+    // per socket method only, protected by m_TosMutex
+    std::mutex          m_TosMutex;
+    int                 m_iCurrentTos = 0;  // last IP_TOS the kernel accepted, 0 for a new socket
 
 private:
-    // Sets IP_TOS only when it differs from the cached value. Called by
-    // Send (tos=0) and SendVoice (tos=DSCP_VALUE<<2) before each sendto.
-    // A burst of voice frames or keepalives pays the setsockopt syscall
-    // once, not once per frame. Single-threaded access only — see class
-    // comment above.
+    // which method works on this system, checked once
+    static bool MarksPackets(void);
+
+    // send once, with IP_TOS tos (0 = unmarked)
+    int SendOnce(const void *, size_t, const struct sockaddr_in &, int tos);
+    int SendMarked(const void *, size_t, const struct sockaddr_in &, int tos);
+    int SendVoice(const CBuffer &, const struct sockaddr_in &);
+
+    // per socket method: call it with m_TosMutex locked. If the kernel refuses
+    // tos, m_iCurrentTos keeps the old value and errno holds the reason
     void SetTosIfChanged(int tos);
 };
 

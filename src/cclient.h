@@ -48,7 +48,9 @@
 // class
 
 // One token per recording. A link change invalidates all outstanding copies.
-// Clients -> token is the only lock order. TX never needs Clients during I/O.
+// Lock order: Clients, then the send lock of CUdpSocket (only where the marking
+// is per socket), then this token. The token is always the last lock, nothing is
+// locked while it is held. TX never needs Clients during I/O.
 struct CEchoLink
 {
     explicit CEchoLink(int origin) : protocol(origin) {}

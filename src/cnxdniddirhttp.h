@@ -4,6 +4,9 @@
 //
 //  Created for NXDN Reflector peering support
 //
+// Copyright (c) 2026 Luc Engelmann (LX1IQ)
+// Maintenance and further development of XLX.
+//
 // ----------------------------------------------------------------------------
 //    This file is part of xlxd.
 //
@@ -45,10 +48,8 @@ public:
 protected:
     // reload helpers
     bool NeedReload(void)  { return true; }
-    bool HttpGet(const char *, const char *, int, CBuffer *);
-
-    // data
-    std::string m_LastSource;
+    const char *GetLocalPath(void) const;
+    bool Download(const char *, const char *, CBuffer *);
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////

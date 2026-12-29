@@ -27,6 +27,7 @@
 #include "main.h"
 #include "cconfig.h"
 #include <string.h>
+#include <sstream>
 #include "cclient.h"
 #include "cdcsclient.h"
 #include "cdcsprotocol.h"
@@ -461,11 +462,14 @@ void CDcsProtocol::RxTask(void)
                                 safeCs[j] = (Buffer.data()[j] >= 0x20 && Buffer.data()[j] < 0x7F) ? (char)Buffer.data()[j] : '.';
                             safeCs[8] = 0;
 
+                            // own number format, all threads share the one of std::cout
+                            std::ostringstream code;
+                            code << std::hex << (int)(unsigned char)requestedModule;
                             std::cout << "DCS connect rejected from " << Ip
                                       << " - callsign: '" << safeCs << "'"
                                       << " module: " << (IsLetter(clientModule) ? clientModule : '?')
                                       << " requesting: " << (IsLetter(requestedModule) ? requestedModule : '?')
-                                      << " (0x" << std::hex << (int)(unsigned char)requestedModule << std::dec << ")";
+                                      << " (0x" << code.str() << ")";
                             if ( !callsign.IsValid() )
                                 std::cout << " [invalid callsign]";
                             if ( !IsLetter(requestedModule) )
@@ -506,14 +510,17 @@ void CDcsProtocol::RxTask(void)
                               << Buffer.size() << " bytes) from " << Ip;
                     if ( !dvFault.empty() ) std::cout << " - " << dvFault;
                     std::cout << " [";
+                    // own number format, all threads share the one of std::cout
+                    std::ostringstream dump;
+                    dump << std::hex << std::setfill('0');
                     int dumpLen = MIN((int)Buffer.size(), 16);
                     for ( int i = 0; i < dumpLen; i++ )
                     {
-                        if ( i > 0 ) std::cout << " ";
-                        std::cout << std::hex << std::setfill('0') << std::setw(2) << (int)(unsigned char)Buffer.data()[i];
+                        if ( i > 0 ) dump << " ";
+                        dump << std::setw(2) << (int)(unsigned char)Buffer.data()[i];
                     }
-                    if ( (int)Buffer.size() > 16 ) std::cout << " ...";
-                    std::cout << std::dec << "]" << std::endl;
+                    if ( (int)Buffer.size() > 16 ) dump << " ...";
+                    std::cout << dump.str() << "]" << std::endl;
                 }
             }
         }

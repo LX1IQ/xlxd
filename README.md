@@ -104,9 +104,11 @@ xlxd checks `xlxd.ini` every 3 minutes and reloads it when it changes. Most sett
 
 ## Important: Start Limit under systemd
 
-When it starts, xlxd downloads the DMR, YSF and NXDN lists before it reports that it is ready. systemd allows 90 seconds for this by default. If the servers answer very slowly, this is not enough: systemd stops the start and tries again, and this repeats for as long as the servers are slow.
+**This applies to versions up to 2.7.3-beta.1.** When they start, they download the DMR, YSF and NXDN lists before they report that they are ready. systemd allows 90 seconds for this by default. If the servers answer very slowly, this is not enough: systemd stops the start and tries again, and this repeats for as long as the servers are slow.
 
-In a test with three very slow downloads, systemd gave up after 90 seconds. With a limit of 360 seconds, xlxd was ready after 180 seconds. **We recommend a limit of 360 seconds.**
+In a test with three very slow downloads, systemd gave up after 90 seconds. With a limit of 360 seconds, xlxd was ready after 180 seconds. **We recommend a limit of 360 seconds for these versions.**
+
+Since 2.7.3-rc.1, xlxd downloads the lists in the background, and its start does not wait for the servers. The longer limit is no longer needed for this. **Leave it as it is if you have set it:** you need it again if you go back to an earlier version.
 
 Since 2.7.3-beta.1, `scripts/xlxd.service` contains this limit. **Existing installations keep their installed service file,** because `make install` does not change it. If you have changed that file, do not copy the new one over it.
 
@@ -165,10 +167,13 @@ Read the release notes of the new version first. If you upgrade from a version b
 2. Get the new version and build XLX. The reflector can keep running:
    ```bash
    cd xlxd
-   git fetch https://github.com/LX1IQ/xlxd.git tag v2.7.3-beta.1
-   git checkout v2.7.3-beta.1
-   cd src && make clean && make
+   git fetch https://github.com/LX1IQ/xlxd.git tag v2.7.3-rc.1
+   git checkout v2.7.3-rc.1
+   cd src && make clean
+   make 'CFLAGS=-c -std=c++11 -pthread -O2' all
    ```
+   **Use the `make` line exactly as shown.** The tests of this release used this optimized build (`-O2`). A plain `make` builds without optimization, and the complete program was not tested that way.
+
    The version comes directly from `LX1IQ/xlxd`. **This also works if your source folder was cloned from `LX3JL/xlxd`,** and it does not change your Git remotes. `git pull` and `git fetch --tags` normally ask only the repository your folder was cloned from, so they may not find this version. For another version, use its tag in both lines.
 
    **Only if you upgrade from a version older than 2.6.0,** build AMBEd too, in the folder `ambed`:
@@ -176,7 +181,11 @@ Read the release notes of the new version first. If you upgrade from a version b
    make clean && make
    ```
 
-3. Check the start limit of the service, see "Start Limit under systemd" above.
+3. Look for old lists. Normally these files do not exist:
+   ```bash
+   ls -l /xlxd/dmrid.dat /xlxd/ysfnode.dat /xlxd/nxdn.csv
+   ```
+   Since 2.7.3-rc.1, **every entry in them wins over the downloaded lists**, see "DMR, YSF and NXDN lists" below. If you find an old complete list, move it to another folder. For versions up to 2.7.3-beta.1, check the start limit instead, see "Start Limit under systemd" above.
 
 4. Stop the service before you replace the program:
    ```bash
@@ -404,9 +413,12 @@ defaults, plus a few build-time settings:
 #### Compile and install
 ```bash
 make clean
-make
+make 'CFLAGS=-c -std=c++11 -pthread -O2' all
 make install
 ```
+
+The tests of this release used this optimized build (`-O2`). A plain `make` builds without
+optimization, and the complete program was not tested that way.
 
 #### Configure xlxd.ini
 ```bash
@@ -432,8 +444,21 @@ The last command must show `6min`. If the time is shorter, see "Start Limit unde
 See `scripts/README.md` for details, and for systems without systemd.
 
 #### DMR, YSF and NXDN lists
-Nothing to do. xlxd downloads these lists itself, at every start and then at regular
-intervals: DMR and YSF every 3 hours, NXDN every 12 hours. They are kept in memory only.
+Nothing to do. xlxd downloads these lists itself in the background, shortly after every
+start and then at regular intervals: DMR and YSF every 3 hours, NXDN every 12 hours.
+
+After each valid download, xlxd stores the list in `/xlxd/dmrid.dat.downloaded`,
+`/xlxd/ysfnode.dat.downloaded` and `/xlxd/nxdn.csv.downloaded`. At the next start it uses
+these copies at once, also if the server cannot be reached. A failed download, or one without
+any valid entry, changes nothing. The server does not send the length of a list, so xlxd cannot
+always see that a list is incomplete. Compare the numbers in the log lines `Read ...` if entries
+are missing. xlxd must be allowed to write in this folder.
+
+You can add your own entries in `/xlxd/dmrid.dat`, `/xlxd/ysfnode.dat` and `/xlxd/nxdn.csv`,
+in the format of the lists. xlxd never changes these files and works without them. **An entry
+in your file always wins over a downloaded one**, so do not leave an old complete list there.
+A change is used at the next download or restart. The paths can be changed in `[Files]` in
+`xlxd.ini`.
 
 Only if you set `DMRIDDB_USE_RLX_SERVER` to 0 in `main.h` before compiling, xlxd reads the
 DMR list from a local file, which you have to provide:
@@ -733,7 +758,7 @@ NX00100 192.168.1.100:41400 B
 
 ### NXDN ID Database
 
-XLX downloads the NXDN user database at every start and then every 12 hours, and keeps it in memory only. This allows XLX to display callsigns instead of numeric NXDN IDs when users transmit.
+XLX downloads the NXDN user database shortly after every start and then every 12 hours, and keeps a local copy for the next start. This allows XLX to display callsigns instead of numeric NXDN IDs when users transmit.
 
 **Data Sources:**
 - Primary: `http://xlxapi.rlx.lu/api/exportnxdn.php`
@@ -748,7 +773,7 @@ Configuration in `main.h`:
 #define NXDNIDDB_REFRESH_RATE           720     // in minutes (12 hours)
 ```
 
-The local file path can be changed with `NXDNIDDB_PATH` in `[Files]` in `xlxd.ini`. It is only used if `NXDNIDDB_USE_RLX_SERVER` is 0.
+The local file path can be changed with `NXDNIDDB_PATH` in `[Files]` in `xlxd.ini`. Entries in this file win over downloaded ones. The downloaded list is stored next to it with the suffix `.downloaded`. If `NXDNIDDB_USE_RLX_SERVER` is 0, xlxd only reads the local file.
 
 ### Notes
 

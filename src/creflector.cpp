@@ -2486,14 +2486,15 @@ bool CReflector::UpdateListenMac(void)
 {
     struct ifaddrs *ifap, *ifaptr;
     char host[NI_MAXHOST];
-    char *ifname = NULL;
+    const char *ifname = NULL;
     bool found = false;
     
-    // iterate through all our AF_INET interface to find the one
-    // of our listening ip
+    // read the interface list once, both searches use the same list
     if ( getifaddrs(&ifap) == 0 )
     {
-        for ( ifaptr = ifap; (ifaptr != NULL) && !found; ifaptr = (ifaptr)->ifa_next )
+        // iterate through all our AF_INET interface to find the one
+        // of our listening ip
+        for ( ifaptr = ifap; (ifaptr != NULL) && (ifname == NULL); ifaptr = (ifaptr)->ifa_next )
         {
             // is it an AF_INET?
             if ( ifaptr->ifa_addr && ifaptr->ifa_addr->sa_family == AF_INET )
@@ -2506,35 +2507,26 @@ bool CReflector::UpdateListenMac(void)
                 {
                     if ( CIp(host) == m_Ip )
                     {
-                        // yes, found it
-                        found = true;
-                        ifname = new char[strlen(ifaptr->ifa_name)+1];
-                        strcpy(ifname, ifaptr->ifa_name);
+                        // yes, found it. The name belongs to the list
+                        ifname = ifaptr->ifa_name;
                     }
                 }
             }
            
         }
-        freeifaddrs(ifap);
-    }
-    
-    // if listening interface name found, iterate again
-    // to find the corresponding AF_PACKET interface
-    if ( found )
-    {
-        found = false;
-        if ( getifaddrs(&ifap) == 0 )
+        
+        // if listening interface name found, iterate again
+        // to find the corresponding AF_PACKET interface
+        for ( ifaptr = ifap; (ifaptr != NULL) && (ifname != NULL) && !found; ifaptr = (ifaptr)->ifa_next )
         {
-            for ( ifaptr = ifap; (ifaptr != NULL) && !found; ifaptr = (ifaptr)->ifa_next )
+            // an entry can have no address, for example without a hardware address
+            if ( ifaptr->ifa_addr && (ifaptr->ifa_addr->sa_family == AF_PACKET) && !strcmp((ifaptr)->ifa_name, ifname) )
             {
-                if ( !strcmp((ifaptr)->ifa_name, ifname) && (ifaptr->ifa_addr->sa_family == AF_PACKET) )
+                found = true;
+                struct sockaddr_ll *s = (struct sockaddr_ll *)(ifaptr->ifa_addr);
+                for ( int i = 0; i < 6; i++ )
                 {
-                    found = true;
-                    struct sockaddr_ll *s = (struct sockaddr_ll *)(ifaptr->ifa_addr);
-                    for ( int i = 0; i < 6; i++ )
-                    {
-                        m_Mac[i] = s->sll_addr[i];
-                    }
+                    m_Mac[i] = s->sll_addr[i];
                 }
             }
         }
@@ -2576,7 +2568,8 @@ bool CReflector::UpdateListenMac(void)
                         NULL, 0, NI_NUMERICHOST);
                 if (s != 0)
                 {
-                   return false;
+                   // the next interface can still be ours, and the list must be freed
+                   continue;
                 }
                 // is it our listening ip ?
                 if ( CIp(host) == m_Ip )

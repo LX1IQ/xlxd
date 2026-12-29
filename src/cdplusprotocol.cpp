@@ -27,6 +27,7 @@
 #include "main.h"
 #include "cconfig.h"
 #include <string.h>
+#include <sstream>
 #include "cclient.h"
 #include "cdplusclient.h"
 #include "cdplusprotocol.h"
@@ -489,14 +490,17 @@ void CDplusProtocol::RxTask(void)
             else
             {
                 std::cout << "DPlus unknown packet (" << Buffer.size() << " bytes) from " << Ip << " [";
+                // own number format, all threads share the one of std::cout
+                std::ostringstream dump;
+                dump << std::hex << std::setfill('0');
                 int dumpLen = MIN((int)Buffer.size(), 16);
                 for ( int i = 0; i < dumpLen; i++ )
                 {
-                    if ( i > 0 ) std::cout << " ";
-                    std::cout << std::hex << std::setfill('0') << std::setw(2) << (int)(unsigned char)Buffer.data()[i];
+                    if ( i > 0 ) dump << " ";
+                    dump << std::setw(2) << (int)(unsigned char)Buffer.data()[i];
                 }
-                if ( (int)Buffer.size() > 16 ) std::cout << " ...";
-                std::cout << std::dec << "]" << std::endl;
+                if ( (int)Buffer.size() > 16 ) dump << " ...";
+                std::cout << dump.str() << "]" << std::endl;
             }
         }
     }

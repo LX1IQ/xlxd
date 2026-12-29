@@ -27,6 +27,7 @@
 #include "main.h"
 #include "cconfig.h"
 #include <string.h>
+#include <sstream>
 #include "cclient.h"
 #include "cdextraclient.h"
 #include "cdextraprotocol.h"
@@ -333,11 +334,14 @@ void CDextraProtocol::RxTask(void)
                         CCallsign callsign;
                         callsign.SetCallsign(Buffer.data(), 8);
 
+                        // own number format, all threads share the one of std::cout
+                        std::ostringstream code;
+                        code << std::hex << (int)(unsigned char)requestedModule;
                         std::cout << "DExtra connect rejected from " << Ip
                                   << " - callsign: '" << cs << "'"
                                   << " module: " << (IsLetter(clientModule) ? clientModule : '?')
                                   << " requesting: " << (IsLetter(requestedModule) ? requestedModule : '?')
-                                  << " (0x" << std::hex << (int)(unsigned char)requestedModule << std::dec << ")";
+                                  << " (0x" << code.str() << ")";
                         if ( !callsign.IsValid() )
                             std::cout << " [invalid callsign]";
                         if ( !IsLetter(requestedModule) )
@@ -372,14 +376,17 @@ void CDextraProtocol::RxTask(void)
             else
             {
                 std::cout << "DExtra unknown packet (" << Buffer.size() << " bytes) from " << Ip << " [";
+                // own number format, all threads share the one of std::cout
+                std::ostringstream dump;
+                dump << std::hex << std::setfill('0');
                 int dumpLen = MIN((int)Buffer.size(), 16);
                 for ( int i = 0; i < dumpLen; i++ )
                 {
-                    if ( i > 0 ) std::cout << " ";
-                    std::cout << std::hex << std::setfill('0') << std::setw(2) << (int)(unsigned char)Buffer.data()[i];
+                    if ( i > 0 ) dump << " ";
+                    dump << std::setw(2) << (int)(unsigned char)Buffer.data()[i];
                 }
-                if ( (int)Buffer.size() > 16 ) std::cout << " ...";
-                std::cout << std::dec << "]" << std::endl;
+                if ( (int)Buffer.size() > 16 ) dump << " ...";
+                std::cout << dump.str() << "]" << std::endl;
             }
         }
     }

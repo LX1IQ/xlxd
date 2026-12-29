@@ -257,28 +257,11 @@ void CProtocol::WaitAndPlayEcho()
 
 bool CProtocol::SendEcho(const CEchoRecording &echo, const CBuffer &buffer)
 {
-    // Serialize only with link invalidation. Per-message TOS avoids touching
-    // the socket-wide TOS cache shared with RX signalling. Never block unlink.
-    CIp destination(echo.ip);
-    iovec data{const_cast<uint8 *>(buffer.data()), buffer.size()};
-    alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))] = {};
-    msghdr msg = {};
-    msg.msg_name = destination.GetSockAddr();
-    msg.msg_namelen = sizeof(sockaddr_in);
-    msg.msg_iov = &data;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control;
-    msg.msg_controllen = sizeof(control);
-    cmsghdr *tos = CMSG_FIRSTHDR(&msg);
-    tos->cmsg_level = IPPROTO_IP;
-    tos->cmsg_type = IP_TOS;
-    tos->cmsg_len = CMSG_LEN(sizeof(int));
-    int value = std::max(0, g_Config.GetVoiceTos());
-    std::memcpy(CMSG_DATA(tos), &value, sizeof(value));
-
-    std::lock_guard<std::mutex> lock(echo.link->mutex);
-    return echo.link->valid && !m_bStopTxThread && !g_Reflector.IsStopping() &&
-        !buffer.empty() && sendmsg(m_Socket.GetSocket(), &msg, MSG_DONTWAIT) == ssize_t(buffer.size());
+    // Serialize only with link invalidation. The socket checks this and sends
+    // under the link lock, always its last one, so unlink is never blocked.
+    auto allowed = [&] { return echo.link->valid && !m_bStopTxThread && !g_Reflector.IsStopping(); };
+    return !buffer.empty() &&
+        m_Socket.SendGuardedVoice(buffer, echo.ip, echo.link->mutex, allowed) == int(buffer.size());
 }
 
 void CProtocol::TxTask(void)
